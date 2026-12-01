@@ -613,6 +613,9 @@ func (s *Site) Apply(config *qdr.RouterConfig) bool {
 	if mode := s.routerMode(); config.Metadata.Mode != mode {
 		updated = true
 		config.Metadata.Mode = mode
+		// Link connectors are written only when the Link itself changes.
+		// Reapply them so role and endpoint follow the new router mode (#2644).
+		(&eligibleLinksConfig{site: s}).Apply(config)
 	}
 	if dcc := s.site.Spec.GetRouterDataConnectionCount(); config.Metadata.DataConnectionCount != dcc {
 		updated = true
