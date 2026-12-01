@@ -613,9 +613,18 @@ func (s *Site) Apply(config *qdr.RouterConfig) bool {
 	if mode := s.routerMode(); config.Metadata.Mode != mode {
 		updated = true
 		config.Metadata.Mode = mode
-		// Link connectors are written only when the Link itself changes.
-		// Reapply them so role and endpoint follow the new router mode (#2644).
+		// Reapply link connectors for the new mode. Drop one that still has the
+		// previous role, which happens when the Link has no matching endpoint (#2644).
 		(&eligibleLinksConfig{site: s}).Apply(config)
+		want := qdr.RoleInterRouter
+		if config.IsEdge() {
+			want = qdr.RoleEdge
+		}
+		for name := range s.links {
+			if connector, ok := config.Connectors[name]; ok && connector.Role != want {
+				site.NewRemoveConnector(name).Apply(config)
+			}
+		}
 	}
 	if dcc := s.site.Spec.GetRouterDataConnectionCount(); config.Metadata.DataConnectionCount != dcc {
 		updated = true

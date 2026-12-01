@@ -65,3 +65,44 @@ func TestSiteApplyUpdatesConnectorWhenEdgeChanges(t *testing.T) {
 		assert.Equal(t, config.Connectors["to-west"].Port, "55671")
 	})
 }
+
+func TestSiteApplyRemovesConnectorWithoutMatchingEndpoint(t *testing.T) {
+	cases := []struct {
+		name      string
+		startEdge bool
+		role      string
+		port      string
+	}{
+		{name: "only inter-router", startEdge: false, role: string(qdr.RoleInterRouter), port: "55671"},
+		{name: "only edge", startEdge: true, role: string(qdr.RoleEdge), port: "45671"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			definition := &skupperv2alpha1.Link{
+				ObjectMeta: metav1.ObjectMeta{Name: "to-west"},
+				Spec: skupperv2alpha1.LinkSpec{
+					Endpoints: []skupperv2alpha1.Endpoint{
+						{Name: tc.role, Host: "west.example", Port: tc.port},
+					},
+				},
+			}
+			link := sitepkg.NewLink(definition.Name, SSL_PROFILE_PATH, nil)
+			link.Update(definition)
+			s := &Site{
+				site: &skupperv2alpha1.Site{
+					ObjectMeta: metav1.ObjectMeta{Name: "east", Namespace: "east"},
+					Spec:       skupperv2alpha1.SiteSpec{Edge: tc.startEdge},
+				},
+				links:  map[string]*sitepkg.Link{definition.Name: link},
+				logger: slog.Default(),
+			}
+			config := qdr.InitialConfig("east-${HOSTNAME}", "east", "test", tc.startEdge, 3)
+			assert.Assert(t, link.Apply(&config))
+
+			s.site.Spec.Edge = !tc.startEdge
+			assert.Assert(t, s.Apply(&config))
+			_, ok := config.Connectors["to-west"]
+			assert.Assert(t, !ok)
+		})
+	}
+}
