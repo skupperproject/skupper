@@ -6,6 +6,7 @@
   
   vars:
     test_identifier: "Hello World with System Sites (Manual Reload)"
+    sc_controller_container: "{{ ansible_user }}-skupper-controller"
 
   environment:
     SKUPPER_PLATFORM: "{{ platform }}"
@@ -17,6 +18,27 @@
 
     - name: "[ {{ test_identifier }} ] - Main test block"
       block:
+        - name: "[ {{ test_identifier }} - Setup ] Fail if the images to test are not provided"
+          ansible.builtin.assert:
+            that:
+              - skupper_system_controller_image | length > 0
+              - skupper_cli_image | length > 0
+            fail_msg: >-
+              SKUPPER_SYSTEM_CONTROLLER_IMAGE and SKUPPER_CLI_IMAGE must be set
+              to the images to be tested
+
+        - name: "[ {{ test_identifier }} - Setup ] Get the digests of the images in the registry"
+          ansible.builtin.shell: "set -o pipefail; skopeo inspect --raw --tls-verify=false docker://{{ item }} | sha256sum | cut -d' ' -f1 | sed 's/^/sha256:/'"
+          args:
+            executable: /bin/bash
+          loop:
+            - "{{ skupper_system_controller_image }}"
+            - "{{ skupper_cli_image }}"
+          register: sc_registry_digests
+          changed_when: false
+          run_once: true
+          delegate_to: localhost
+
         - name: "[ {{ test_identifier }} ] - Install system controller"
           skupper.v2.controller:
             action: install
@@ -25,6 +47,34 @@
           run_once: true
           delegate_to: localhost
           register: system_install
+
+        - name: "[ {{ test_identifier }} ] - Record that the controller was installed by this test"
+          ansible.builtin.set_fact:
+            sc_controller_installed: "{{ system_install.changed }}"
+
+        - name: "[ {{ test_identifier }} - Verify ] Inspect the controller container"
+          ansible.builtin.command: "{{ platform }} inspect {{ sc_controller_container }}"
+          register: sc_controller_inspect
+          changed_when: false
+          run_once: true
+          delegate_to: localhost
+
+        - name: "[ {{ test_identifier }} - Verify ] Inspect the controller image"
+          ansible.builtin.command: "{{ platform }} image inspect {{ (sc_controller_inspect.stdout | from_json)[0].Image }}"
+          register: sc_controller_image_inspect
+          changed_when: false
+          run_once: true
+          delegate_to: localhost
+
+        - name: "[ {{ test_identifier }} - Verify ] The controller runs the image from the local registry"
+          ansible.builtin.assert:
+            that:
+              - (sc_controller_inspect.stdout | from_json)[0].State.Running
+              - (sc_controller_inspect.stdout | from_json)[0].Config.Image == skupper_system_controller_image
+              - sc_registry_digests.results[0].stdout in
+                (sc_controller_image_inspect.stdout | from_json)[0].RepoDigests | join(',')
+          run_once: true
+          delegate_to: localhost
 
         # West Site - Setup and get token
         - name: "[ {{ test_identifier }} ] - West Site Setup"
@@ -81,6 +131,21 @@
               register: east 
           when: "'east' in inventory_hostname"
 
+        - name: "[ {{ test_identifier }} - Verify ] Inspect the cli image"
+          ansible.builtin.command: "{{ platform }} image inspect {{ skupper_cli_image }}"
+          register: sc_cli_image_inspect
+          changed_when: false
+          run_once: true
+          delegate_to: localhost
+
+        - name: "[ {{ test_identifier }} - Verify ] The cli image was pulled from the local registry"
+          ansible.builtin.assert:
+            that:
+              - sc_registry_digests.results[1].stdout in
+                (sc_cli_image_inspect.stdout | from_json)[0].RepoDigests | join(',')
+          run_once: true
+          delegate_to: localhost
+
         # Verify connectivity - test if backend is accessible from frontend container
         - name: "[ {{ test_identifier }} ] - Test via Skupper (listener)"
           ansible.builtin.command:
@@ -91,6 +156,11 @@
           until: curl_result.rc == 0
           when: "'west' in inventory_hostname"
           changed_when: false
+
+      rescue:
+        - name: "[ {{ test_identifier }} ] - Run the rescue role"
+          ansible.builtin.include_role:
+            name: e2e.tests.rescue
 
       always:
         - name: "[ {{ test_identifier }} ] - Post-test cleanup"

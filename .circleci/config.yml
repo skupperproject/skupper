@@ -1,4 +1,10 @@
 version: 2.1
+
+parameters:
+  e2e_registry_image:
+    type: string
+    default: "docker.io/library/registry:2"
+
 orbs:
     kube-orb: circleci/kubernetes@0.11.0
     go: circleci/go@1.7.1
@@ -287,6 +293,31 @@ jobs:
       - kind-install
       - attach_workspace:
           at: .
+      - skopeo-install
+      - run:
+          name: Start local registry
+          command: |
+            docker run -d --name e2e-registry \
+              -p 127.0.0.1:5000:5000 \
+              --read-only --tmpfs /var/lib/registry \
+              --cap-drop ALL \
+              << pipeline.parameters.e2e_registry_image >>
+            sudo mkdir -p /etc/containers/registries.conf.d
+            printf '[[registry]]\nlocation = "localhost:5000"\ninsecure = true\n' \
+              | sudo tee /etc/containers/registries.conf.d/e2e-local.conf
+            for i in $(seq 1 30); do
+              curl -fsS http://127.0.0.1:5000/v2/ && break
+              sleep 1
+            done
+      - run:
+          name: Push system-controller and cli images to the local registry
+          command: |
+            set -x
+            E2E_TAG="ci-${CIRCLE_BUILD_NUM}"
+            make push-multiarch-oci-system-controller push-multiarch-oci-cli \
+              REGISTRY=localhost:5000/skupper IMAGE_TAG="${E2E_TAG}"
+            echo "export SKUPPER_CLI_IMAGE=localhost:5000/skupper/cli:${E2E_TAG}" >> "$BASH_ENV"
+            echo "export SKUPPER_SYSTEM_CONTROLLER_IMAGE=localhost:5000/skupper/system-controller:${E2E_TAG}" >> "$BASH_ENV"
       - run:
           name: Cloud Provider Kind
           background: true
@@ -358,8 +389,6 @@ jobs:
           name: Running E2E Tests
           command: |
             set -x
-            export SKUPPER_SYSTEM_CONTROLLER_IMAGE="quay.io/skupper/system-controller:<< parameters.image_tag >>"
-            export SKUPPER_CLI_IMAGE="quay.io/skupper/cli:<< parameters.image_tag >>"
             cd tests
             cp ~/kc.west ~/.kube/config
             make ci-tests
