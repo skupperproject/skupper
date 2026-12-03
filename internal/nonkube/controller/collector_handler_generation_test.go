@@ -35,14 +35,11 @@ var (
 func setupCollectorFS(t *testing.T) string {
 	t.Helper()
 	collectorDataHomeOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "collector-generations")
-		if err != nil {
-			t.Fatal(err)
-		}
+		dir := t.TempDir()
 		collectorDataHome = dir
 		// root uses DefaultRootDataHome, other users use XDG_DATA_HOME
 		api.DefaultRootDataHome = dir
-		os.Setenv("XDG_DATA_HOME", dir)
+		t.Setenv("XDG_DATA_HOME", dir)
 	})
 	nsDir := filepath.Join(api.GetDataHome(), "namespaces", generationTestNamespace)
 	if err := os.RemoveAll(nsDir); err != nil {
