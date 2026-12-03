@@ -94,9 +94,12 @@ spec:
                     (including when unset on upgraded sites). If unset, interpreted
                     internally as `dedicated`.
 
+                    Note: `transit` and `shared` mode semantics are reserved for future
+                    implementation and currently behave as standard interior sites.
+
                     - `dedicated`: Skupper sites dedicated to a single VAN.
-                    - `transit`: Transit-only interior sites used to build backbones for shared networks.
-                    - `shared`: Sites used to provide multi-VAN access to a shared network.
+                    - `transit`: (Reserved for future implementation) Transit-only interior sites used to build backbones for shared networks.
+                    - `shared`: (Reserved for future implementation) Sites used to provide multi-VAN access to a shared network.
                 settings:
                   description: |-
                     Advanced. A map containing additional settings. Each map

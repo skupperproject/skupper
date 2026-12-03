@@ -195,6 +195,8 @@ type SiteList struct {
 	Items       []Site `json:"items"`
 }
 
+// SiteMode identifies the operating mode of a site.
+// transit and shared semantics are reserved for future implementation and currently behave as standard interior sites.
 type SiteMode string
 
 const (

@@ -186,6 +186,9 @@ func TestSiteCRD_ModeSchema(t *testing.T) {
 	if !strings.Contains(modeSchema.Description, "Skupper sites dedicated to a single VAN") {
 		t.Errorf("expected spec.mode description to describe dedicated mode, got %q", modeSchema.Description)
 	}
+	if !strings.Contains(modeSchema.Description, "reserved for future") || !strings.Contains(modeSchema.Description, "standard interior sites") {
+		t.Errorf("expected spec.mode description to note that transit and shared semantics are reserved and currently behave as interior sites, got %q", modeSchema.Description)
+	}
 	for _, req := range specSchema.Required {
 		if req == "mode" {
 			t.Error("expected spec.mode to be optional")
