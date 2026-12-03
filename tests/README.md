@@ -38,6 +38,7 @@ The `e2e` directory contains tests that validate Skupper functionality across di
 - **[attached-connector](e2e/scenarios/attached-connector/)**: A test to validate Skupper connectivity using attached connectors, including network performance testing with iperf3.
 - **[redis](e2e/scenarios/redis/)**: A test to validate Skupper functionality with Redis, including data persistence and replication.
 - **[ha](e2e/scenarios/ha/)**: A test to validate Skupper's high availability mode.
+- **[system-sites](e2e/scenarios/system-sites/)**: A test that validates multi-site Skupper communication on system sites using the `system-controller` and `cli` images built from the branch.
 
 ## Adding a new E2E test to be run on CI
 

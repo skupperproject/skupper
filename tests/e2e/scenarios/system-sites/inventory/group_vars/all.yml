@@ -1,0 +1,7 @@
+---
+ansible_connection: local
+ansible_user: "{{ lookup('env', 'USER') }}"
+debug: false
+namespace_prefix: "e2e-system-sites"
+skupper_cli_image: "{{ lookup('ansible.builtin.env', 'SKUPPER_CLI_IMAGE') }}"
+skupper_system_controller_image: "{{ lookup('ansible.builtin.env', 'SKUPPER_SYSTEM_CONTROLLER_IMAGE') }}"

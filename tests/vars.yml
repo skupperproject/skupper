@@ -93,6 +93,16 @@ RESOURCE_DELAY_MULTIPLIER:  1
 #
 
 ##################################################
+# System sites variables
+##################################################
+# These are read from the environment. Both are required
+# by the system-sites scenario:
+#   SKUPPER_SYSTEM_CONTROLLER_IMAGE=localhost:5000/skupper/system-controller:<tag>
+#   SKUPPER_CLI_IMAGE=localhost:5000/skupper/cli:<tag>
+#
+# skip_teardown: false
+
+##################################################
 # Custom Labels and Annotations constants
 ##################################################
 # Define the custom annotations
