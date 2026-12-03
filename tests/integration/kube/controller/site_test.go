@@ -120,7 +120,7 @@ func TestSiteModeCRDValidation(t *testing.T) {
 					Mode: modePtr(mode),
 				},
 			}, metav1.CreateOptions{})
-			assert.ErrorContains(t, err, "spec.edge cannot be true when spec.mode is set to a value other than 'dedicated'")
+			assert.ErrorContains(t, err, "spec.edge is only allowed when spec.mode is unset or 'dedicated' (other modes manage router mode automatically)")
 		}
 	})
 
@@ -204,6 +204,6 @@ func TestSiteModeCRDValidation(t *testing.T) {
 		assert.NilError(t, err)
 		transitSite.Spec.Edge = true
 		_, err = sites.Update(ctx, transitSite, metav1.UpdateOptions{})
-		assert.ErrorContains(t, err, "spec.edge cannot be true when spec.mode is set to a value other than 'dedicated'")
+		assert.ErrorContains(t, err, "spec.edge is only allowed when spec.mode is unset or 'dedicated' (other modes manage router mode automatically)")
 	})
 }

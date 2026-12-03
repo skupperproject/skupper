@@ -203,7 +203,7 @@ const (
 	SiteModeShared    SiteMode = "shared"
 )
 
-// +kubebuilder:validation:XValidation:rule="!has(self.edge) || !self.edge || !has(self.mode) || self.mode == 'dedicated'",message="spec.edge cannot be true when spec.mode is set to a value other than 'dedicated'"
+// +kubebuilder:validation:XValidation:rule="!has(self.edge) || !self.edge || !has(self.mode) || self.mode == 'dedicated'",message="spec.edge is only allowed when spec.mode is unset or 'dedicated' (other modes manage router mode automatically)"
 type SiteSpec struct {
 	ServiceAccount string `json:"serviceAccount,omitempty"`
 	LinkAccess     string `json:"linkAccess,omitempty"`
