@@ -36,8 +36,28 @@ func TestSiteStateValidator_Validate(t *testing.T) {
 			errorContains: "edge sites cannot have HA enabled",
 		},
 		{
+			info: "invalid-site-dedicated-mode-edge-with-ha",
+			siteState: customize(func(siteState *api.SiteState) {
+				mode := v2alpha1.SiteModeDedicated
+				siteState.Site.Spec.Mode = &mode
+				siteState.Site.Spec.Edge = true
+				siteState.Site.Spec.HA = true
+			}),
+			valid:         false,
+			errorContains: "edge sites cannot have HA enabled",
+		},
+		{
 			info: "valid-site-edge-without-ha",
 			siteState: customize(func(siteState *api.SiteState) {
+				siteState.Site.Spec.Edge = true
+			}),
+			valid: true,
+		},
+		{
+			info: "valid-site-dedicated-mode-edge-without-ha",
+			siteState: customize(func(siteState *api.SiteState) {
+				mode := v2alpha1.SiteModeDedicated
+				siteState.Site.Spec.Mode = &mode
 				siteState.Site.Spec.Edge = true
 			}),
 			valid: true,
@@ -48,6 +68,115 @@ func TestSiteStateValidator_Validate(t *testing.T) {
 				siteState.Site.Spec.HA = true
 			}),
 			valid: true,
+		},
+		{
+			info: "valid-site-mode-dedicated",
+			siteState: customize(func(siteState *api.SiteState) {
+				siteState.Site.Spec.Mode = siteModePtr(v2alpha1.SiteModeDedicated)
+			}),
+			valid: true,
+		},
+		{
+			info: "valid-site-mode-transit",
+			siteState: customize(func(siteState *api.SiteState) {
+				siteState.Site.Spec.Mode = siteModePtr(v2alpha1.SiteModeTransit)
+			}),
+			valid: true,
+		},
+		{
+			info: "valid-site-mode-shared",
+			siteState: customize(func(siteState *api.SiteState) {
+				siteState.Site.Spec.Mode = siteModePtr(v2alpha1.SiteModeShared)
+			}),
+			valid: true,
+		},
+		{
+			info: "invalid-site-mode-unknown",
+			siteState: customize(func(siteState *api.SiteState) {
+				siteState.Site.Spec.Mode = siteModePtr(v2alpha1.SiteMode("unknown"))
+			}),
+			valid:         false,
+			errorContains: `invalid spec.mode "unknown" (allowed values: [dedicated transit shared])`,
+		},
+		{
+			info: "invalid-site-mode-empty",
+			siteState: customize(func(siteState *api.SiteState) {
+				siteState.Site.Spec.Mode = siteModePtr(v2alpha1.SiteMode(""))
+			}),
+			valid:         false,
+			errorContains: `invalid spec.mode "" (allowed values: [dedicated transit shared])`,
+		},
+		{
+			info: "invalid-site-mode-unknown-with-edge",
+			siteState: customize(func(siteState *api.SiteState) {
+				siteState.Site.Spec.Mode = siteModePtr(v2alpha1.SiteMode("dedicatedEdge"))
+				siteState.Site.Spec.Edge = true
+			}),
+			valid:         false,
+			errorContains: `invalid spec.mode "dedicatedEdge" (allowed values: [dedicated transit shared])`,
+		},
+		{
+			info: "invalid-site-edge-with-transit-mode",
+			siteState: customize(func(siteState *api.SiteState) {
+				siteState.Site.Spec.Mode = siteModePtr(v2alpha1.SiteModeTransit)
+				siteState.Site.Spec.Edge = true
+			}),
+			valid:         false,
+			errorContains: "spec.edge is only allowed when spec.mode is unset or 'dedicated'",
+		},
+		{
+			info: "invalid-site-edge-with-shared-mode",
+			siteState: customize(func(siteState *api.SiteState) {
+				siteState.Site.Spec.Mode = siteModePtr(v2alpha1.SiteModeShared)
+				siteState.Site.Spec.Edge = true
+			}),
+			valid:         false,
+			errorContains: "spec.edge is only allowed when spec.mode is unset or 'dedicated'",
+		},
+		{
+			info: "invalid-site-mode-set-on-reload",
+			siteState: customize(func(siteState *api.SiteState) {
+				siteState.Site.Spec.Mode = siteModePtr(v2alpha1.SiteModeDedicated)
+			}),
+			currentState:  fakeSiteState(),
+			valid:         false,
+			errorContains: "spec.mode is immutable",
+		},
+		{
+			info: "invalid-site-mode-changed-on-reload",
+			siteState: customize(func(siteState *api.SiteState) {
+				siteState.Site.Spec.Mode = siteModePtr(v2alpha1.SiteModeTransit)
+			}),
+			currentState: customize(func(siteState *api.SiteState) {
+				siteState.Site.Spec.Mode = siteModePtr(v2alpha1.SiteModeDedicated)
+			}),
+			valid:         false,
+			errorContains: "spec.mode is immutable",
+		},
+		{
+			info:      "invalid-site-mode-cleared-on-reload",
+			siteState: fakeSiteState(),
+			currentState: customize(func(siteState *api.SiteState) {
+				siteState.Site.Spec.Mode = siteModePtr(v2alpha1.SiteModeDedicated)
+			}),
+			valid:         false,
+			errorContains: "spec.mode is immutable",
+		},
+		{
+			info: "valid-site-mode-unchanged-on-reload",
+			siteState: customize(func(siteState *api.SiteState) {
+				siteState.Site.Spec.Mode = siteModePtr(v2alpha1.SiteModeTransit)
+			}),
+			currentState: customize(func(siteState *api.SiteState) {
+				siteState.Site.Spec.Mode = siteModePtr(v2alpha1.SiteModeTransit)
+			}),
+			valid: true,
+		},
+		{
+			info:         "valid-site-mode-unset-unchanged-on-reload",
+			siteState:    fakeSiteState(),
+			currentState: fakeSiteState(),
+			valid:        true,
 		},
 		{
 			info: "invalid-link-access-name",
@@ -393,4 +522,8 @@ func customize(fn func(siteState *api.SiteState)) *api.SiteState {
 	siteState := fakeSiteState()
 	fn(siteState)
 	return siteState
+}
+
+func siteModePtr(mode v2alpha1.SiteMode) *v2alpha1.SiteMode {
+	return &mode
 }

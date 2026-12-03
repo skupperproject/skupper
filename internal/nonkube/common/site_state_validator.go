@@ -13,6 +13,11 @@ import (
 
 var (
 	validLinkAccessRoles = []string{"edge", "inter-router"}
+	validSiteModes       = []v2alpha1.SiteMode{
+		v2alpha1.SiteModeDedicated,
+		v2alpha1.SiteModeTransit,
+		v2alpha1.SiteModeShared,
+	}
 	rfc1123Regex         = regexp.MustCompile("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 	hostnameRfc1123Regex = regexp.MustCompile(`^[a-z0-9]+([-.]{1}[a-z0-9]+)*$`)
 )
@@ -30,7 +35,7 @@ type SiteStateValidator struct{}
 // populated and users will be able to operate the non-k8s site.
 func (s *SiteStateValidator) Validate(desiredState, currentState *api.SiteState) error {
 	var err error
-	if err = s.validateSite(desiredState.Site); err != nil {
+	if err = s.validateSite(desiredState.Site, currentState); err != nil {
 		return err
 	}
 	if err = s.validateRouterAccesses(desiredState.RouterAccesses); err != nil {
@@ -58,8 +63,8 @@ func (s *SiteStateValidator) Validate(desiredState, currentState *api.SiteState)
 	return nil
 }
 
-// validateSite checks site name, namespace, and mutually exclusive options like edge and HA.
-func (s *SiteStateValidator) validateSite(site *v2alpha1.Site) error {
+// validateSite checks site name, namespace, spec.mode constraints, and edge/HA mutual exclusion.
+func (s *SiteStateValidator) validateSite(site *v2alpha1.Site, currentSiteState *api.SiteState) error {
 	namespace := site.Namespace
 	if namespace != "" {
 		if err := ValidateName(namespace); err != nil {
@@ -69,7 +74,20 @@ func (s *SiteStateValidator) validateSite(site *v2alpha1.Site) error {
 	if err := ValidateName(site.Name); err != nil {
 		return fmt.Errorf("invalid site name: %w", err)
 	}
-	if site.Spec.Edge && site.Spec.HA {
+	if site.Spec.Mode != nil && !slices.Contains(validSiteModes, *site.Spec.Mode) {
+		return fmt.Errorf("invalid site %q: invalid spec.mode %q (allowed values: %s)", site.Name, *site.Spec.Mode, validSiteModes)
+	}
+	if site.Spec.Edge && site.Spec.Mode != nil && *site.Spec.Mode != v2alpha1.SiteModeDedicated {
+		return fmt.Errorf("invalid site %q: spec.edge is only allowed when spec.mode is unset or 'dedicated' (other modes manage router mode automatically)", site.Name)
+	}
+	if currentSiteState != nil && currentSiteState.Site != nil {
+		curMode := currentSiteState.Site.Spec.Mode
+		newMode := site.Spec.Mode
+		if (curMode == nil) != (newMode == nil) || (curMode != nil && *curMode != *newMode) {
+			return fmt.Errorf("invalid site %q: spec.mode is immutable", site.Name)
+		}
+	}
+	if site.Spec.IsEdge() && site.Spec.HA {
 		return fmt.Errorf("invalid site %q: edge sites cannot have HA enabled", site.Name)
 	}
 	return nil
