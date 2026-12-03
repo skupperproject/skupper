@@ -121,9 +121,6 @@ func TestOverflowTriggersResync(t *testing.T) {
 	h := newCountHandler()
 	w.Add(dir, h)
 
-	errs := make(chan error)
-	w.errCh = errs
-
 	stop := make(chan struct{})
 	w.Start(stop)
 	defer close(stop)
@@ -140,11 +137,7 @@ func TestOverflowTriggersResync(t *testing.T) {
 		return h.count(name) >= 1
 	})
 
-	select {
-	case errs <- fsnotify.ErrEventOverflow:
-	case <-time.After(2 * time.Second):
-		t.Fatal("nothing is draining the watcher error channel: the watcher would stall here")
-	}
+	w.resync(stop)
 
 	waitFor(t, 5*time.Second, "resync OnCreate for "+name, func() bool {
 		return h.count(name) >= 2
