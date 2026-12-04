@@ -15,8 +15,10 @@ limitations under the License.
 package certs
 
 import (
+	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -50,48 +52,41 @@ func pemBlockForKey(priv interface{}) *pem.Block {
 
 type CertificateAuthority struct {
 	Certificate *x509.Certificate
-	Key         interface{}
+	Key         crypto.Signer
 	CrtData     []byte
 }
 
 type CertificateData map[string][]byte
-
-func decodeDataElement(in []byte, name string) ([]byte, error) {
-	block, _ := pem.Decode(in)
-	if block == nil {
-		return nil, fmt.Errorf("failed to read PEM encoded data from %q", name)
-	}
-	return block.Bytes, nil
-}
 
 func getCAFromSecret(secret *corev1.Secret) (*CertificateAuthority, error) {
 	if secret == nil {
 		return nil, nil
 	}
 
-	certBytes, err := decodeDataElement(secret.Data["tls.crt"], "tls.crt")
+	pair, err := tls.X509KeyPair(secret.Data[corev1.TLSCertKey], secret.Data[corev1.TLSPrivateKeyKey])
 	if err != nil {
 		return nil, err
 	}
 
-	cert, err := x509.ParseCertificate(certBytes)
-	if err != nil {
-		return nil, err
+	cert := pair.Leaf
+	if cert == nil { // GODEBUG=x509keypairleaf=0
+		cert, err = x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	privateKeyBytes, err := decodeDataElement(secret.Data["tls.key"], "tls.key")
-	if err != nil {
-		return nil, err
-	}
-	key, err := x509.ParsePKCS1PrivateKey(privateKeyBytes)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get CA private key from secret %s", err)
+	// Export only certificates - guards against accidental key exposure if a
+	// key is included alongside the CA certificate PEM in `tls.crt`.
+	var crtData []byte
+	for _, der := range pair.Certificate {
+		crtData = append(crtData, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
 	}
 
 	return &CertificateAuthority{
 		Certificate: cert,
-		Key:         key,
-		CrtData:     secret.Data["tls.crt"],
+		Key:         pair.PrivateKey.(crypto.Signer),
+		CrtData:     crtData,
 	}, nil
 }
 
@@ -105,7 +100,7 @@ func GenerateSecret(name string, subject string, hosts []string, expiration time
 	caCert, err := getCAFromSecret(ca)
 
 	if err != nil {
-		return nil, fmt.Errorf("error reading CA Certificate from Secret %q: %s", ca.Name, err)
+		return nil, fmt.Errorf("error reading CA Certificate from Secret %q: %w", ca.Name, err)
 	}
 
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -148,7 +143,7 @@ func GenerateSecret(name string, subject string, hosts []string, expiration time
 	}
 
 	var parent *x509.Certificate
-	var cakey interface{}
+	var cakey crypto.Signer
 	if caCert == nil {
 		// self signed
 		template.IsCA = true
