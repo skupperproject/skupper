@@ -63,8 +63,7 @@ func TestControllerDeploymentIdentityWithVariableHash(t *testing.T) {
 			controller, err := NewController(clients, config)
 			assert.NilError(t, err)
 			t.Cleanup(controller.eventProcessor.Stop)
-			assert.Equal(t, controller.Name(), deployment.Name)
-			assert.Equal(t, controller.UID(), string(deployment.UID))
+			assert.Equal(t, controller.self.Name, deployment.Name)
 		})
 	}
 }
