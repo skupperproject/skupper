@@ -3,7 +3,9 @@ package controller
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 	internalclient "github.com/skupperproject/skupper/internal/kube/client"
 	fakeclient "github.com/skupperproject/skupper/internal/kube/client/fake"
 	"github.com/skupperproject/skupper/internal/kube/grants"
+	kubeqdr "github.com/skupperproject/skupper/internal/kube/qdr"
 	"github.com/skupperproject/skupper/internal/kube/resource"
 	"github.com/skupperproject/skupper/internal/kube/securedaccess"
 	"github.com/skupperproject/skupper/internal/kube/watchers"
@@ -42,7 +45,7 @@ func (m routingMetric) Inc() {
 func (m routingMetric) Dec()            {}
 func (m routingMetric) Observe(float64) { m.Inc() }
 
-type routingMetrics struct{ access, certificate, accessRetries atomic.Int64 }
+type routingMetrics struct{ site, access, gateway, certificate, accessRetries, siteRetries, accessNotifications atomic.Int64 }
 
 func (*routingMetrics) NewAddedMetric(string) watchers.CounterMetric      { return routingMetric{} }
 func (*routingMetrics) NewDepthMetric(string) watchers.GaugeMetric        { return routingMetric{} }
@@ -51,10 +54,17 @@ func (m *routingMetrics) NewRetriesMetric(kind string) watchers.CounterMetric {
 	if kind == skupperv2alpha1.SchemeGroupVersion.String()+" SecuredAccess" {
 		return routingMetric{&m.accessRetries}
 	}
+	if kind == "SiteScope" {
+		return routingMetric{&m.siteRetries}
+	}
 	return routingMetric{}
 }
 func (m *routingMetrics) NewWorkDurationMetric(kind string) watchers.ObservableMetric {
 	switch kind {
+	case skupperv2alpha1.SchemeGroupVersion.String() + " SecuredAccess":
+		return routingMetric{&m.accessNotifications}
+	case "SiteScope":
+		return routingMetric{&m.site}
 	case "AccessScope":
 		return routingMetric{&m.access}
 	case "CertificateScope":
@@ -88,10 +98,46 @@ func advanceRoutingVersions(clients internalclient.Clients) {
 // population, domain Handle calls or resource callback invocation.
 func routingController(t *testing.T, clients internalclient.Clients, access *securedaccess.Config, options ...watchers.EventProcessorCustomizer) (*Controller, func()) {
 	t.Helper()
-	advanceRoutingVersions(clients)
+	enableSSA(clients)
+	// Preserve the current spec when the fake client updates status.
+	if skupper, ok := clients.GetSkupperClient().(*skupperfake.Clientset); ok {
+		skupper.PrependReactor("update", "*", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.GetSubresource() != "status" {
+				return false, nil, nil
+			}
+			update := action.(k8stesting.UpdateAction).GetObject()
+			metadata, err := meta.Accessor(update)
+			if err != nil {
+				return true, nil, err
+			}
+			stored, err := skupper.Tracker().Get(action.GetResource(), action.GetNamespace(), metadata.GetName())
+			if err != nil {
+				return true, nil, err
+			}
+			var merged runtime.Object
+			switch update := update.(type) {
+			case *skupperv2alpha1.Certificate:
+				copy := stored.(*skupperv2alpha1.Certificate).DeepCopy()
+				copy.Status = update.DeepCopy().Status
+				copy.ResourceVersion = update.ResourceVersion
+				merged = copy
+			case *skupperv2alpha1.SecuredAccess:
+				copy := stored.(*skupperv2alpha1.SecuredAccess).DeepCopy()
+				copy.Status = update.DeepCopy().Status
+				copy.ResourceVersion = update.ResourceVersion
+				merged = copy
+			default:
+				return false, nil, nil
+			}
+			err = skupper.Tracker().Update(action.GetResource(), merged, action.GetNamespace())
+			return true, merged, err
+		})
+		advanceRoutingVersions(clients)
+	}
 	c, err := NewController(clients, routingConfig(access), options...)
 	assert.NilError(t, err)
 	stop := make(chan struct{})
+	c.stopCh, c.siteScope.Stop = stop, stop
 	c.eventProcessor.StartWatchers(stop)
 	syncContext, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -100,14 +146,9 @@ func routingController(t *testing.T, clients internalclient.Clients, access *sec
 	var stopped atomic.Bool
 	shutdown := func() {
 		if stopped.CompareAndSwap(false, true) {
-			// Legacy Site creates private Secret subscriptions even without a
-			// Site definition. Its lifetime is intentionally not migrated here;
-			// explicitly retire test-owned Sites before stopping the test API.
-			for _, site := range c.sites {
-				site.Deleted()
-			}
 			close(stop)
 			c.eventProcessor.Stop()
+			c.stopPodWatches()
 		}
 	}
 	t.Cleanup(shutdown)
@@ -133,26 +174,6 @@ func TestRoutingCertificateWatchDelivery(t *testing.T) {
 	second.Name, second.UID = "second", "second"
 	clients, err := fakeclient.NewFakeClient("test", nil, []runtime.Object{leaf, second}, "")
 	assert.NilError(t, err)
-	// The plain tracker replaces the entire object even for status updates.
-	// Preserve the stored spec when a queued scope has an older cache snapshot;
-	// do not hide that legitimate informer lag by waiting before reconciliation.
-	// This models status isolation, not API resourceVersion conflict detection.
-	skupper := clients.Skupper.(*skupperfake.Clientset)
-	skupper.PrependReactor("update", "certificates", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		if action.GetSubresource() != "status" {
-			return false, nil, nil
-		}
-		update := action.(k8stesting.UpdateAction).GetObject().(*skupperv2alpha1.Certificate)
-		stored, err := skupper.Tracker().Get(action.GetResource(), action.GetNamespace(), update.Name)
-		if err != nil {
-			return true, nil, err
-		}
-		merged := stored.(*skupperv2alpha1.Certificate).DeepCopy()
-		merged.Status = update.DeepCopy().Status
-		merged.ResourceVersion = update.ResourceVersion
-		err = skupper.Tracker().Update(action.GetResource(), merged, action.GetNamespace())
-		return true, merged, err
-	})
 	c, _ := routingController(t, clients, &securedaccess.Config{})
 	definitions := clients.Skupper.SkupperV2alpha1().Certificates("test")
 	secrets := clients.Kube.CoreV1().Secrets("test")
@@ -187,42 +208,94 @@ func TestRoutingCertificateWatchDelivery(t *testing.T) {
 		current, err := secrets.Get(ctx, "leaf", metav1.GetOptions{})
 		return err == nil && string(current.Data["tls.crt"]) != string(before.Data["tls.crt"])
 	})
-	// Synchronous authors share one write-through view before informer delivery.
-	alice := []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "alice", UID: "alice"}}
-	bob := []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "bob", UID: "bob"}}
-	assert.NilError(t, c.certMgr.Ensure("test", "shared", "ca", "first", []string{"alice.example"}, false, true, alice))
-	assert.NilError(t, c.certMgr.Ensure("test", "shared", "ca", "second", []string{"bob.example"}, false, true, bob))
-	routingUntil(t, c, "queued acknowledgment preserves shared host/subject authoring", func() bool {
-		current, _ := definitions.Get(ctx, "shared", metav1.GetOptions{})
-		return current != nil && meta.IsStatusConditionTrue(current.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_READY)
-	})
-	shared, err := definitions.Get(ctx, "shared", metav1.GetOptions{})
+	current, err := definitions.Get(ctx, "leaf", metav1.GetOptions{})
 	assert.NilError(t, err)
-	assert.Equal(t, shared.Spec.Subject, "first")
-	assert.DeepEqual(t, shared.Spec.Hosts, []string{"alice.example", "bob.example"})
-	routingUntil(t, c, "shared status acknowledgment has reached the cache", func() bool {
-		observed, _ := c.certificateWatcher.Get("test/shared")
-		return observed != nil && meta.IsStatusConditionTrue(observed.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_READY)
-	})
-	shared, err = definitions.Get(ctx, "shared", metav1.GetOptions{})
+	current.Spec.Subject, current.Spec.Hosts = "external", []string{"new.example"}
+	_, err = definitions.Update(ctx, current, metav1.UpdateOptions{})
 	assert.NilError(t, err)
-	shared.Spec.Subject = "external"
-	_, err = definitions.Update(ctx, shared, metav1.UpdateOptions{})
-	assert.NilError(t, err)
-	routingUntil(t, c, "external Certificate observation invalidates authored view", func() bool {
-		observed, _ := c.certificateWatcher.Get("test/shared")
-		secret, err := secrets.Get(ctx, "shared", metav1.GetOptions{})
-		if observed == nil || observed.Spec.Subject != "external" || err != nil {
+	routingUntil(t, c, "external Certificate spec reaches Secret", func() bool {
+		secret, err := secrets.Get(ctx, "leaf", metav1.GetOptions{})
+		if err != nil {
 			return false
 		}
 		certificate, err := certs.DecodeCertificate(secret.Data["tls.crt"])
-		return err == nil && certificate.Subject.CommonName == "external"
+		return err == nil && certificate.Subject.CommonName == "external" && certificate.VerifyHostname("new.example") == nil
 	})
-	assert.NilError(t, c.certMgr.Ensure("test", "shared", "ca", "ignored-shared-subject", []string{"bob-new.example"}, false, true, bob))
-	shared, err = definitions.Get(ctx, "shared", metav1.GetOptions{})
+}
+
+func TestRoutingStaleListenerServiceDeleteRetries(t *testing.T) {
+	ctx := context.Background()
+	definition := f.site("site", "test", "none", false, false)
+	listener := f.listener("listener", "test", "stale", 8080)
+	clients, err := fakeclient.NewFakeClient("test", nil, []runtime.Object{definition, listener}, "")
 	assert.NilError(t, err)
-	assert.Equal(t, shared.Spec.Subject, "external", "authoring must not overwrite from stale write-through state")
-	assert.DeepEqual(t, shared.Spec.Hosts, []string{"alice.example", "bob-new.example"})
+	metrics := &routingMetrics{}
+	noResync := func(p *watchers.EventProcessor) { p.SetResync(0); p.SetResyncShort(0) }
+	c, _ := routingController(t, clients, &securedaccess.Config{EnabledAccessTypes: []string{"local"}}, watchers.WithMetricsProvider(metrics), noResync)
+	services := clients.Kube.CoreV1().Services("test")
+	routingUntil(t, c, "Listener Service created", func() bool {
+		_, err := services.Get(ctx, "stale", metav1.GetOptions{})
+		return err == nil
+	})
+	before, err := services.Get(ctx, "stale", metav1.GetOptions{})
+	assert.NilError(t, err)
+	var deny atomic.Bool
+	deny.Store(true)
+	var failures atomic.Int64
+	clients.Kube.(*k8sfake.Clientset).PrependReactor("delete", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if deny.Load() {
+			failures.Add(1)
+			return true, nil, apierrors.NewConflict(corev1.Resource("services"), "stale", errors.New("injected delete conflict"))
+		}
+		return false, nil, nil
+	})
+	assert.NilError(t, clients.Skupper.SkupperV2alpha1().Listeners("test").Delete(ctx, listener.Name, metav1.DeleteOptions{}))
+	routingUntil(t, c, "failed stale Service deletion reaches Site retries", func() bool {
+		return failures.Load() >= 2 && metrics.siteRetries.Load() > 0
+	})
+	after, err := services.Get(ctx, "stale", metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, after, before)
+	deny.Store(false)
+	routingUntil(t, c, "Site retry deletes stale Service", func() bool {
+		_, err := services.Get(ctx, "stale", metav1.GetOptions{})
+		return apierrors.IsNotFound(err)
+	})
+}
+
+func TestRoutingSiteCertificateCreateFailureRetries(t *testing.T) {
+	ctx := context.Background()
+	definition := f.site("site", "test", "none", false, false)
+	clients, err := fakeclient.NewFakeClient("test", nil, []runtime.Object{definition}, "")
+	assert.NilError(t, err)
+	var deny atomic.Bool
+	deny.Store(true)
+	var failures atomic.Int64
+	clients.Skupper.(*skupperfake.Clientset).PrependReactor("create", "certificates", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.CreateAction).GetObject().(*skupperv2alpha1.Certificate).Name == "skupper-site-ca" && deny.Load() {
+			failures.Add(1)
+			return true, nil, errors.New("site CA creation denied")
+		}
+		return false, nil, nil
+	})
+	metrics := &routingMetrics{}
+	noResync := func(p *watchers.EventProcessor) { p.SetResync(0); p.SetResyncShort(0) }
+	c, _ := routingController(t, clients, &securedaccess.Config{EnabledAccessTypes: []string{"local"}}, watchers.WithMetricsProvider(metrics), noResync)
+	sites := clients.Skupper.SkupperV2alpha1().Sites("test")
+	routingUntil(t, c, "CA authoring failure survives successful failure status", func() bool {
+		current, err := sites.Get(ctx, definition.Name, metav1.GetOptions{})
+		if err != nil {
+			return false
+		}
+		condition := meta.FindStatusCondition(current.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_CONFIGURED)
+		return failures.Load() >= 2 && metrics.siteRetries.Load() > 0 && condition != nil && condition.Status == metav1.ConditionFalse && strings.Contains(condition.Message, "site CA creation denied")
+	})
+	deny.Store(false)
+	routingUntil(t, c, "Site retry recovers CA authoring", func() bool {
+		current, err := sites.Get(ctx, definition.Name, metav1.GetOptions{})
+		_, secretErr := clients.Kube.CoreV1().Secrets("test").Get(ctx, "skupper-site-ca", metav1.GetOptions{})
+		return err == nil && secretErr == nil && meta.IsStatusConditionTrue(current.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_CONFIGURED)
+	})
 }
 
 func TestRoutingAccessDependenciesAndRestart(t *testing.T) {
@@ -359,37 +432,36 @@ func TestRoutingLegacyRouterAccess(t *testing.T) {
 				return false, nil, nil
 			})
 			metrics := &routingMetrics{}
+			enableSSA(clients)
 			advanceRoutingVersions(clients)
 			c, err := NewController(clients, routingConfig(&securedaccess.Config{EnabledAccessTypes: []string{"local"}}), watchers.WithMetricsProvider(metrics))
 			assert.NilError(t, err)
 			stop := make(chan struct{})
 			t.Cleanup(func() {
-				for _, site := range c.sites {
-					site.Deleted()
-				}
 				close(stop)
 				c.eventProcessor.Stop()
 			})
-			assert.NilError(t, c.init(stop)) // Includes legacy recovery and second Pod sync.
+			assert.NilError(t, c.init(stop)) // One complete initial inventory barrier.
 			api := clients.Skupper.SkupperV2alpha1().RouterAccesses("test")
 			routingUntil(t, c, "Access endpoints propagate through legacy Site callback", func() bool {
 				current, _ := api.Get(ctx, ra.Name, metav1.GetOptions{})
 				return current != nil && len(current.Status.Endpoints) > 0
 			})
 			accesses := clients.Skupper.SkupperV2alpha1().SecuredAccesses("test")
-			current, err := accesses.Get(ctx, "edge", metav1.GetOptions{})
+			_, err = accesses.Get(ctx, "edge", metav1.GetOptions{})
 			assert.NilError(t, err)
 			if tc.failStatus {
-				current.Status.Endpoints = []skupperv2alpha1.Endpoint{{Name: "inter-router", Host: "external.example", Port: "1234"}}
-				failNext.Store(true)
-				_, err = accesses.UpdateStatus(ctx, current, metav1.UpdateOptions{})
+				// Clear endpoints to trigger a RouterAccess status repair.
+				observed, err := api.Get(ctx, ra.Name, metav1.GetOptions{})
 				assert.NilError(t, err)
-				routingUntil(t, c, "legacy callback errors reach serial queue retry", func() bool { return metrics.accessRetries.Load() > 0 })
+				observed.Status.Endpoints = nil
+				_, err = api.UpdateStatus(ctx, observed, metav1.UpdateOptions{})
+				assert.NilError(t, err)
+				failNext.Store(true)
+				routingUntil(t, c, "RouterAccess status errors reach Site scope retry", func() bool { return metrics.siteRetries.Load() > 0 })
 				return
 			}
-			// A surviving RouterAccess still demands this Access: the legacy
-			// RouterAccess callback can recreate it after withdrawal. Observe
-			// the real status transition, not a permanently empty endpoint set.
+			// Watch endpoint withdrawal before reconciliation recreates the Access.
 			changes, err := api.Watch(ctx, metav1.ListOptions{})
 			assert.NilError(t, err)
 			defer changes.Stop()
@@ -440,8 +512,414 @@ func TestRoutingOptionalProviderRegistration(t *testing.T) {
 	assert.Assert(t, fresh.accessCaches.Gateways.HasSynced()(), "only a completed list is authoritative empty inventory")
 }
 
-// Namespace events route only controlled Accesses; the Gateway event routes
-// every controlled namespace. Each wakeup here runs exactly one Access scope.
+func TestSiteScopeInputIsolation(t *testing.T) {
+	for _, occupied := range []bool{false, true} {
+		name := "malformed network status"
+		if occupied {
+			name = "occupied default access"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			definition := f.site("site", "test", "none", false, false)
+			objects := []runtime.Object{definition, f.listener("listener", "test", "frontend", 8080), f.connectorWithSelector("unmatched", "test", "app=absent", 8080)}
+			var native []runtime.Object
+			var access *skupperv2alpha1.RouterAccess
+			if occupied {
+				definition.Spec.LinkAccess = "default"
+				access = f.routerAccess("skupper-router", "test", "local", "", false, "", f.role("edge", 45672))
+				access.UID = "user-access"
+				objects = append(objects, access)
+			} else {
+				native = append(native, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "skupper-network-status"}, Data: map[string]string{"NetworkStatus": "{bad"}})
+			}
+			clients, err := fakeclient.NewFakeClient("test", native, objects, "")
+			assert.NilError(t, err)
+			h := newSiteScopeTest(t, clients)
+			if occupied {
+				assert.ErrorContains(t, h.run(), "name is occupied")
+			} else {
+				assert.NilError(t, h.run())
+			}
+			api := clients.Skupper.SkupperV2alpha1()
+			listener, err := api.Listeners("test").Get(ctx, "listener", metav1.GetOptions{})
+			assert.NilError(t, err)
+			assert.Assert(t, listener.IsConfigured())
+			_, err = clients.Kube.CoreV1().Services("test").Get(ctx, "frontend", metav1.GetOptions{})
+			assert.NilError(t, err)
+			current, err := api.Sites("test").Get(ctx, "site", metav1.GetOptions{})
+			assert.NilError(t, err)
+			condition := meta.FindStatusCondition(current.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_CONFIGURED)
+			assert.Assert(t, condition != nil)
+			if occupied {
+				assert.Equal(t, condition.Status, metav1.ConditionFalse)
+				assert.Assert(t, strings.Contains(condition.Message, "name is occupied"))
+				observed, err := api.RouterAccesses("test").Get(ctx, access.Name, metav1.GetOptions{})
+				assert.NilError(t, err)
+				assert.DeepEqual(t, observed.Spec, access.Spec)
+				assert.Equal(t, observed.UID, access.UID)
+				assert.Equal(t, len(observed.OwnerReferences), 0)
+			} else {
+				assert.Equal(t, condition.Status, metav1.ConditionTrue)
+				assert.NilError(t, api.Listeners("test").Delete(ctx, "listener", metav1.DeleteOptions{}))
+				assert.NilError(t, h.run())
+				_, err := clients.Kube.CoreV1().Services("test").Get(ctx, "frontend", metav1.GetOptions{})
+				assert.Assert(t, apierrors.IsNotFound(err))
+				current, err = api.Sites("test").Get(ctx, "site", metav1.GetOptions{})
+				assert.NilError(t, err)
+				assert.Assert(t, meta.IsStatusConditionTrue(current.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_CONFIGURED))
+			}
+		})
+	}
+}
+
+func TestRoutingMatchingRequiresReadyRouter(t *testing.T) {
+	ctx := context.Background()
+	listener := f.listener("listener", "test", "frontend", 8080)
+	connector := f.connector("connector", "test", "backend.example", 8080)
+	listener.Spec.RoutingKey, connector.Spec.RoutingKey = "route", "route"
+	multi := f.multiKeyListener("multi", "test", "multi", 8081)
+	multi.Spec.Strategy.Priority.RoutingKeys = []string{"route", "missing"}
+	attached := f.attachedConnector("attached", "test", "test", "app=backend", 8080)
+	binding := f.attachedConnectorBinding("attached", "test", "test")
+	binding.Spec.RoutingKey = "route"
+	backend := f.pod("backend", "test", map[string]string{"app": "backend"}, nil, f.podStatus("10.2.0.4", corev1.PodRunning, f.podCondition(corev1.PodReady, corev1.ConditionTrue)))
+	network := f.skupperNetworkStatus("test", f.networkStatusInfo("site", "test", map[string]string{"route": "listener"}, map[string]string{"route": "backend"}).info())
+	clients, err := fakeclient.NewFakeClient("test", []runtime.Object{network, backend}, []runtime.Object{f.site("site", "test", "none", false, false), listener, connector, multi, attached, binding}, "")
+	assert.NilError(t, err)
+	c, _ := routingController(t, clients, &securedaccess.Config{EnabledAccessTypes: []string{"local"}})
+	api := clients.Skupper.SkupperV2alpha1()
+	check := func(matched bool, message string) {
+		t.Helper()
+		routingUntil(t, c, "matching follows running router and current network observations", func() bool {
+			l, _ := api.Listeners("test").Get(ctx, listener.Name, metav1.GetOptions{})
+			v, _ := api.Connectors("test").Get(ctx, connector.Name, metav1.GetOptions{})
+			m, _ := api.MultiKeyListeners("test").Get(ctx, multi.Name, metav1.GetOptions{})
+			b, _ := api.AttachedConnectorBindings("test").Get(ctx, binding.Name, metav1.GetOptions{})
+			if l == nil || v == nil || m == nil || b == nil {
+				return false
+			}
+			for _, status := range []struct {
+				conditions []metav1.Condition
+				condition  string
+			}{
+				{l.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_MATCHED},
+				{v.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_MATCHED},
+				{m.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_OPERATIONAL},
+				{b.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_MATCHED},
+			} {
+				condition := meta.FindStatusCondition(status.conditions, status.condition)
+				if condition == nil || meta.IsStatusConditionTrue(status.conditions, status.condition) != matched || !meta.IsStatusConditionTrue(status.conditions, skupperv2alpha1.CONDITION_TYPE_CONFIGURED) || (message != "" && condition.Message != message) {
+					return false
+				}
+				ready := meta.FindStatusCondition(status.conditions, skupperv2alpha1.CONDITION_TYPE_READY)
+				if ready == nil || (ready.Status == metav1.ConditionTrue) != matched || ready.Reason != condition.Reason || ready.Message != condition.Message {
+					return false
+				}
+			}
+			if m.Status.HasDestination != matched || m.Status.Strategy == nil || m.Status.Strategy.Priority == nil {
+				return false
+			}
+			if (m.Status.StatusType == skupperv2alpha1.StatusReady) != matched {
+				return false
+			}
+			wantKeys := []string{}
+			if matched {
+				wantKeys = []string{"route"}
+			}
+			if !slices.Equal(m.Status.Strategy.Priority.RoutingKeysReachable, wantKeys) {
+				return false
+			}
+			return true
+		})
+	}
+	check(false, "Router is not running")
+	_, err = clients.Kube.CoreV1().Pods("test").Create(ctx, f.pod("router", "test", map[string]string{"skupper.io/component": "router", "skupper.io/type": "site"}, nil, f.podStatus("10.2.0.3", corev1.PodRunning, f.podCondition(corev1.PodReady, corev1.ConditionTrue))), metav1.CreateOptions{})
+	assert.NilError(t, err)
+	check(true, "")
+	cms := clients.Kube.CoreV1().ConfigMaps("test")
+	broken, err := cms.Get(ctx, network.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	broken.Data = map[string]string{"NetworkStatus": "{bad"}
+	_, err = cms.Update(ctx, broken, metav1.UpdateOptions{})
+	assert.NilError(t, err)
+	check(false, "Network status unavailable")
+	broken, err = cms.Get(ctx, network.Name, metav1.GetOptions{})
+	assert.NilError(t, err)
+	broken.Data = network.Data
+	_, err = cms.Update(ctx, broken, metav1.UpdateOptions{})
+	assert.NilError(t, err)
+	check(true, "")
+	router, err := cms.Get(ctx, "skupper-router", metav1.GetOptions{})
+	assert.NilError(t, err)
+	data := router.DeepCopy().Data
+	router.Data = map[string]string{"skrouterd.json": "{bad"}
+	_, err = cms.Update(ctx, router, metav1.UpdateOptions{})
+	assert.NilError(t, err)
+	routingUntil(t, c, "incomplete derivation reports configuration failure without inventing router readiness", func() bool {
+		l, _ := api.Listeners("test").Get(ctx, listener.Name, metav1.GetOptions{})
+		v, _ := api.Connectors("test").Get(ctx, connector.Name, metav1.GetOptions{})
+		if l == nil || v == nil {
+			return false
+		}
+		for _, conditions := range [][]metav1.Condition{l.Status.Conditions, v.Status.Conditions} {
+			if !meta.IsStatusConditionFalse(conditions, skupperv2alpha1.CONDITION_TYPE_CONFIGURED) || !meta.IsStatusConditionTrue(conditions, skupperv2alpha1.CONDITION_TYPE_MATCHED) {
+				return false
+			}
+		}
+		return true
+	})
+	router, err = cms.Get(ctx, "skupper-router", metav1.GetOptions{})
+	assert.NilError(t, err)
+	router.Data = data
+	_, err = cms.Update(ctx, router, metav1.UpdateOptions{})
+	assert.NilError(t, err)
+	check(true, "")
+	assert.NilError(t, clients.Kube.CoreV1().Pods("test").Delete(ctx, "router", metav1.DeleteOptions{}))
+	check(false, "Router is not running")
+}
+
+func TestRoutingEdgeRouterAccess(t *testing.T) {
+	ctx := context.Background()
+	definition := f.site("site", "test", "local", false, false)
+	cases := []struct {
+		name  string
+		roles []skupperv2alpha1.RouterAccessRole
+	}{
+		{"mixed", []skupperv2alpha1.RouterAccessRole{f.role("edge", 45673), f.role("inter-router", 55673)}},
+		{"interior", []skupperv2alpha1.RouterAccessRole{f.role("inter-router", 55674)}},
+		{"edge", []skupperv2alpha1.RouterAccessRole{f.role("edge", 45675)}},
+	}
+	link := &skupperv2alpha1.Link{ObjectMeta: metav1.ObjectMeta{Name: "upstream", Namespace: "test"}, Spec: skupperv2alpha1.LinkSpec{
+		TlsCredentials: "upstream-tls", Endpoints: []skupperv2alpha1.Endpoint{{Name: "inter-router", Host: "interior.example", Port: "55671"}, {Name: "edge", Host: "edge.example", Port: "45671"}},
+	}}
+	objects := []runtime.Object{definition, f.listener("listener", "test", "frontend", 8080), link}
+	for _, tc := range cases {
+		access := f.routerAccess(tc.name, "test", "local", "", false, "", tc.roles...)
+		access.UID = types.UID(tc.name)
+		objects = append(objects, access)
+	}
+	credential := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "upstream-tls", Namespace: "test"}, Type: corev1.SecretTypeOpaque, Data: map[string][]byte{"ca.crt": []byte("public-ca")}}
+	clients, err := fakeclient.NewFakeClient("test", []runtime.Object{credential}, objects, "")
+	assert.NilError(t, err)
+	clients.Skupper.(*skupperfake.Clientset).PrependReactor("create", "securedaccesses", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		object := action.(k8stesting.CreateAction).GetObject().(*skupperv2alpha1.SecuredAccess)
+		object.UID = types.UID(object.Name)
+		return false, nil, nil
+	})
+	c, _ := routingController(t, clients, &securedaccess.Config{EnabledAccessTypes: []string{"local"}})
+	api := clients.Skupper.SkupperV2alpha1()
+	check := func(edge bool) {
+		t.Helper()
+		routingUntil(t, c, "RouterAccess roles, exposure and status follow Site mode", func() bool {
+			current, _ := api.Sites("test").Get(ctx, definition.Name, metav1.GetOptions{})
+			listener, _ := api.Listeners("test").Get(ctx, "listener", metav1.GetOptions{})
+			cm, _ := clients.Kube.CoreV1().ConfigMaps("test").Get(ctx, "skupper-router", metav1.GetOptions{})
+			if current == nil || listener == nil || cm == nil || meta.IsStatusConditionTrue(current.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_CONFIGURED) == edge || !listener.IsConfigured() {
+				return false
+			}
+			if edge && !strings.Contains(current.Status.Message, "spec.linkAccess") {
+				return false
+			}
+			outbound, _ := api.Links("test").Get(ctx, "upstream", metav1.GetOptions{})
+			if outbound == nil || !meta.IsStatusConditionTrue(outbound.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_CONFIGURED) {
+				return false
+			}
+			config, err := kubeqdr.GetRouterConfigFromConfigMap(cm)
+			if err != nil || config == nil || (config.Metadata.Mode == "edge") != edge {
+				return false
+			}
+			for _, tc := range cases {
+				access, _ := api.RouterAccesses("test").Get(ctx, tc.name, metav1.GetOptions{})
+				if access == nil {
+					return false
+				}
+				invalid := edge
+				condition := meta.FindStatusCondition(access.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_CONFIGURED)
+				if condition == nil || (condition.Status == metav1.ConditionTrue) == invalid {
+					return false
+				}
+				if invalid && (condition.Reason != "Error" || !strings.Contains(condition.Message, "edge Site") || len(access.Status.Endpoints) != 0 || meta.IsStatusConditionTrue(access.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_READY) || meta.IsStatusConditionTrue(access.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_RESOLVED)) {
+					return false
+				}
+				if !invalid && len(access.Status.Endpoints) == 0 {
+					return false
+				}
+				_, err = api.SecuredAccesses("test").Get(ctx, tc.name, metav1.GetOptions{})
+				if (invalid && !apierrors.IsNotFound(err)) || (!invalid && err != nil) {
+					return false
+				}
+				for _, role := range tc.roles {
+					_, exists := config.Listeners[tc.name+"-"+role.Name]
+					if exists == invalid {
+						return false
+					}
+				}
+			}
+			defaultAccess, _ := api.RouterAccesses("test").Get(ctx, "skupper-router", metav1.GetOptions{})
+			_, exposureErr := api.SecuredAccesses("test").Get(ctx, "skupper-router", metav1.GetOptions{})
+			if defaultAccess == nil || defaultAccess.IsConfigured() == edge || (edge && !apierrors.IsNotFound(exposureErr)) || (!edge && exposureErr != nil) {
+				return false
+			}
+			if defaultAccess.FindRole("edge") == nil || defaultAccess.FindRole("inter-router") == nil {
+				return false
+			}
+			connector := config.Connectors["upstream"]
+			if edge {
+				return connector.Role == "edge" && connector.Host == "edge.example"
+			}
+			return connector.Role == "inter-router" && connector.Host == "interior.example"
+		})
+	}
+	check(false)
+	for _, edge := range []bool{true, false} {
+		current, err := api.Sites("test").Get(ctx, definition.Name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		current.Spec.Edge = edge
+		_, err = api.Sites("test").Update(ctx, current, metav1.UpdateOptions{})
+		assert.NilError(t, err)
+		check(edge)
+	}
+	for _, tc := range cases {
+		access, err := api.RouterAccesses("test").Get(ctx, tc.name, metav1.GetOptions{})
+		assert.NilError(t, err)
+		assert.DeepEqual(t, access.Spec.Roles, tc.roles)
+	}
+}
+
+func TestSiteScopeEdgeDefaultAccess(t *testing.T) {
+	for _, accessType := range []string{"", "none", "local", "default"} {
+		t.Run("linkAccess="+accessType, func(t *testing.T) {
+			ctx := context.Background()
+			clients, err := fakeclient.NewFakeClient("test", nil, []runtime.Object{
+				f.site("site", "test", accessType, false, true), f.listener("listener", "test", "frontend", 8080),
+			}, "")
+			assert.NilError(t, err)
+			h := newSiteScopeTest(t, clients)
+			assert.NilError(t, h.run())
+			api := clients.Skupper.SkupperV2alpha1()
+			requested := accessType != "" && accessType != "none"
+			current, err := api.Sites("test").Get(ctx, "site", metav1.GetOptions{})
+			assert.NilError(t, err)
+			assert.Equal(t, meta.IsStatusConditionTrue(current.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_CONFIGURED), !requested)
+			if requested {
+				assert.Assert(t, strings.Contains(current.Status.Message, "spec.linkAccess"))
+			}
+			listener, err := api.Listeners("test").Get(ctx, "listener", metav1.GetOptions{})
+			assert.NilError(t, err)
+			assert.Assert(t, listener.IsConfigured())
+			accesses, err := api.RouterAccesses("test").List(ctx, metav1.ListOptions{})
+			assert.NilError(t, err)
+			assert.Equal(t, len(accesses.Items), 0)
+			exposures, err := api.SecuredAccesses("test").List(ctx, metav1.ListOptions{})
+			assert.NilError(t, err)
+			assert.Equal(t, len(exposures.Items), 0)
+			for range 3 {
+				assert.NilError(t, h.run(), "stable policy diagnostics must not return retry errors")
+			}
+		})
+	}
+}
+
+func TestRoutingSiteAccessFailureIsolation(t *testing.T) {
+	ctx := context.Background()
+	clients, err := fakeclient.NewFakeClient("test", nil, []runtime.Object{
+		f.site("site", "test", "none", false, false),
+		f.listener("listener", "test", "frontend", 8080),
+		f.connectorWithSelector("connector", "test", "app=absent", 8080),
+		f.routerAccess("custom", "test", "local", "missing-tls", false, "", f.role("edge", 45672)),
+	}, "")
+	assert.NilError(t, err)
+	clients.Skupper.(*skupperfake.Clientset).PrependReactor("create", "securedaccesses", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(action.GetResource().GroupResource(), "custom", errors.New("denied exposure"))
+	})
+	metrics := &routingMetrics{}
+	c, _ := routingController(t, clients, &securedaccess.Config{EnabledAccessTypes: []string{"local"}}, watchers.WithMetricsProvider(metrics))
+	api := clients.Skupper.SkupperV2alpha1()
+	routingUntil(t, c, "Access failure is returned for retry without blocking Listener realization", func() bool {
+		l, _ := api.Listeners("test").Get(ctx, "listener", metav1.GetOptions{})
+		s, _ := api.Sites("test").Get(ctx, "site", metav1.GetOptions{})
+		return l != nil && s != nil && metrics.siteRetries.Load() != 0 && meta.IsStatusConditionTrue(l.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_CONFIGURED) && strings.Contains(s.Status.Message, "denied exposure")
+	})
+	connector, err := api.Connectors("test").Get(ctx, "connector", metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.Equal(t, meta.FindStatusCondition(connector.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_CONFIGURED).Message, "No matches for selector")
+	access, err := api.RouterAccesses("test").Get(ctx, "custom", metav1.GetOptions{})
+	assert.NilError(t, err)
+	assert.Equal(t, meta.FindStatusCondition(access.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_CONFIGURED).Message, "TLS credentials secret \"missing-tls\" not found")
+	cm, err := clients.Kube.CoreV1().ConfigMaps("test").Get(ctx, "skupper-router", metav1.GetOptions{})
+	assert.NilError(t, err)
+	config, err := kubeqdr.GetRouterConfigFromConfigMap(cm)
+	assert.NilError(t, err)
+	_, present := config.Bridges.TcpListeners["listener/listener"]
+	assert.Assert(t, present, "unrelated Access refusal must not suppress routing")
+}
+
+func TestSiteScopeCertificateOwnership(t *testing.T) {
+	owner := metav1.OwnerReference{APIVersion: "skupper.io/v2alpha1", Kind: "Site", Name: "site", UID: "site-uid"}
+	replaced := owner
+	replaced.UID = "previous-site-uid"
+	for _, test := range []struct {
+		name   string
+		owners []metav1.OwnerReference
+		access bool
+	}{
+		{name: "unowned"},
+		{name: "replaced Site", owners: []metav1.OwnerReference{replaced}},
+		{name: "co-owned", owners: []metav1.OwnerReference{owner, replaced}},
+		{name: "Access aggregate marker", owners: []metav1.OwnerReference{owner}, access: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			definition := &skupperv2alpha1.Site{ObjectMeta: metav1.ObjectMeta{Name: "site", Namespace: "test", UID: owner.UID}}
+			certificate := &skupperv2alpha1.Certificate{ObjectMeta: metav1.ObjectMeta{Name: "skupper-site-ca", Namespace: "test", UID: "cert-uid", ResourceVersion: "1", OwnerReferences: test.owners,
+				Annotations: map[string]string{"internal.skupper.io/controlled": "true"}}, Spec: skupperv2alpha1.CertificateSpec{Signing: true, Subject: "existing"}}
+			if test.access {
+				certificate.Annotations["internal.skupper.io/secured-access-certificate"] = "true"
+			}
+			clients, err := fakeclient.NewFakeClient("test", nil, []runtime.Object{definition, certificate, f.listener("listener", "test", "frontend", 8080)}, "")
+			assert.NilError(t, err)
+			h := newSiteScopeTest(t, clients)
+			assert.ErrorContains(t, h.run(), "Certificate skupper-site-ca has conflicting ownership")
+			current, err := clients.Skupper.SkupperV2alpha1().Sites("test").Get(ctx, "site", metav1.GetOptions{})
+			assert.NilError(t, err)
+			condition := meta.FindStatusCondition(current.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_CONFIGURED)
+			assert.Assert(t, condition != nil && condition.Status == metav1.ConditionFalse)
+			assert.Assert(t, strings.Contains(condition.Message, "Certificate skupper-site-ca has conflicting ownership"))
+			actual, err := clients.Skupper.SkupperV2alpha1().Certificates("test").Get(ctx, certificate.Name, metav1.GetOptions{})
+			assert.NilError(t, err)
+			assert.DeepEqual(t, actual.Spec, certificate.Spec)
+			assert.DeepEqual(t, actual.OwnerReferences, certificate.OwnerReferences)
+			_, err = clients.Kube.CoreV1().Services("test").Get(ctx, "frontend", metav1.GetOptions{})
+			assert.NilError(t, err, "Certificate refusal must not discard independent infrastructure work")
+		})
+	}
+}
+
+// Count scope runs to detect unnecessary queueing even when plans produce no writes.
+func TestRoutingSecretDependencyFilter(t *testing.T) {
+	clients, err := fakeclient.NewFakeClient("test", nil, nil, "")
+	assert.NilError(t, err)
+	metrics := &routingMetrics{}
+	c, err := NewController(clients, routingConfig(&securedaccess.Config{}), watchers.WithMetricsProvider(metrics))
+	assert.NilError(t, err)
+	defer c.eventProcessor.Stop()
+	c.namespaces.recover()
+	informer := cache.NewSharedIndexInformer(&cache.ListWatch{}, &skupperv2alpha1.Certificate{}, 0, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	c.certificateWatcher = watchers.NewResourceWatcher[*skupperv2alpha1.Certificate](nil, skupperv2alpha1.SchemeGroupVersion, informer)
+	for _, cert := range []*skupperv2alpha1.Certificate{
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "dependent"}, Spec: skupperv2alpha1.CertificateSpec{Ca: "ca", Subject: "server"}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "signing"}, Spec: skupperv2alpha1.CertificateSpec{Signing: true, Ca: "ca", Subject: "self"}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "unrelated"}, Spec: skupperv2alpha1.CertificateSpec{Ca: "another-ca", Subject: "other"}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "other", Name: "dependent"}, Spec: skupperv2alpha1.CertificateSpec{Ca: "ca", Subject: "other"}},
+	} {
+		assert.NilError(t, informer.GetStore().Add(cert))
+	}
+	c.eventProcessor.TestProcessAll()
+	before := metrics.certificate.Load()
+	assert.NilError(t, c.secretChanged("test/ca", nil))
+	c.eventProcessor.TestProcessAll()
+	assert.Equal(t, metrics.certificate.Load()-before, int64(2), "only the same-name scope and test/dependent wake")
+}
 func TestRoutingAccessNamespaceControl(t *testing.T) {
 	ctx := context.Background()
 	access := func(namespace string) *skupperv2alpha1.SecuredAccess {
@@ -502,33 +980,4 @@ func TestRoutingAccessNamespaceControl(t *testing.T) {
 	current, err := clients.Skupper.SkupperV2alpha1().SecuredAccesses("other").Get(ctx, "edge", metav1.GetOptions{})
 	assert.NilError(t, err)
 	assert.Equal(t, len(current.Status.Conditions), 0, "uncontrolled Access is never reconciled")
-}
-
-// The Certificate scope wakes for its same-name Secret and for non-signing
-// Certificates in that namespace naming it as CA. Counting scope runs catches
-// false dependencies even when their plans no-op. Informer delivery of Secrets
-// is covered by TestRoutingCertificateWatchDelivery.
-func TestRoutingSecretDependencyFilter(t *testing.T) {
-	clients, err := fakeclient.NewFakeClient("test", nil, nil, "")
-	assert.NilError(t, err)
-	metrics := &routingMetrics{}
-	c, err := NewController(clients, routingConfig(&securedaccess.Config{}), watchers.WithMetricsProvider(metrics))
-	assert.NilError(t, err)
-	defer c.eventProcessor.Stop()
-	c.namespaces.recover()
-	informer := cache.NewSharedIndexInformer(&cache.ListWatch{}, &skupperv2alpha1.Certificate{}, 0, cache.Indexers{})
-	c.certificateWatcher = watchers.NewResourceWatcher[*skupperv2alpha1.Certificate](nil, skupperv2alpha1.SchemeGroupVersion, informer)
-	for _, cert := range []*skupperv2alpha1.Certificate{
-		{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "dependent"}, Spec: skupperv2alpha1.CertificateSpec{Ca: "ca", Subject: "server"}},
-		{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "signing"}, Spec: skupperv2alpha1.CertificateSpec{Signing: true, Ca: "ca", Subject: "self"}},
-		{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "unrelated"}, Spec: skupperv2alpha1.CertificateSpec{Ca: "another-ca", Subject: "other"}},
-		{ObjectMeta: metav1.ObjectMeta{Namespace: "other", Name: "dependent"}, Spec: skupperv2alpha1.CertificateSpec{Ca: "ca", Subject: "other"}},
-	} {
-		assert.NilError(t, informer.GetStore().Add(cert))
-	}
-	c.eventProcessor.TestProcessAll()
-	before := metrics.certificate.Load()
-	assert.NilError(t, c.secretChanged("test/ca", nil))
-	c.eventProcessor.TestProcessAll()
-	assert.Equal(t, metrics.certificate.Load()-before, int64(2), "only the same-name scope and test/dependent wake")
 }

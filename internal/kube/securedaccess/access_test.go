@@ -44,12 +44,6 @@ func (c *testContext) Namespace() string           { return "controller" }
 func (c *testContext) SnapshotMetadata(ns string) *labels.LabelsAndAnnotations {
 	return c.policy.Snapshot(ns)
 }
-func (c *testContext) SetLabels(ns, name, kind string, ls map[string]string) bool {
-	return c.policy.SetLabels(ns, name, kind, ls)
-}
-func (c *testContext) SetAnnotations(ns, name, kind string, as map[string]string) bool {
-	return c.policy.SetAnnotations(ns, name, kind, as)
-}
 
 func testAccess(kind string) *saapi.SecuredAccess {
 	return &saapi.SecuredAccess{
@@ -74,7 +68,7 @@ type scopeHarness struct {
 }
 
 func testWatcher[T runtime.Object](kind string, stores map[string]cache.Store) *watchers.ResourceWatcher[T] {
-	informer := cache.NewSharedIndexInformer(&cache.ListWatch{}, nil, 0, cache.Indexers{})
+	informer := cache.NewSharedIndexInformer(&cache.ListWatch{}, nil, 0, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 	stores[kind] = informer.GetStore()
 	return watchers.NewResourceWatcher[T](nil, schema.GroupVersion{}, informer)
 }
@@ -851,25 +845,6 @@ func TestCrossScopeOutputNameCollision(t *testing.T) {
 	assert.NilError(t, err)
 	assert.DeepEqual(t, route.OwnerReferences, ownerReferences(first))
 	assert.Equal(t, route.Spec.To.Name, first.Name)
-}
-
-func TestEnsureReplacementBeforeObservation(t *testing.T) {
-	h := newHarness(t, nil)
-	ctx := context.Background()
-	sa := testAccess("local")
-	first := []metav1.OwnerReference{{APIVersion: "skupper.io/v2alpha1", Kind: "Site", Name: "first", UID: "first-uid"}}
-	second := []metav1.OwnerReference{{APIVersion: "skupper.io/v2alpha1", Kind: "Site", Name: "second", UID: "second-uid"}}
-	assert.NilError(t, h.m.Ensure("test", "edge", sa.Spec, map[string]string{"a": "one"}, first))
-	sa.Spec.Ports = sa.Spec.Ports[:1]
-	assert.NilError(t, h.m.Ensure("test", "edge", sa.Spec, map[string]string{"b": "two"}, second))
-	actual, e := h.clients.Skupper.SkupperV2alpha1().SecuredAccesses("test").Get(ctx, "edge", metav1.GetOptions{})
-	assert.NilError(t, e)
-	assert.DeepEqual(t, actual.Spec, sa.Spec)
-	assert.DeepEqual(t, actual.OwnerReferences, second)
-	assert.Equal(t, actual.Annotations["a"], "one")
-	assert.Equal(t, actual.Annotations["b"], "two")
-	assert.NilError(t, h.m.Delete("test", "edge"))
-	assert.NilError(t, h.m.Delete("test", "edge"))
 }
 
 func TestAccessStatusWriteFailureRetries(t *testing.T) {

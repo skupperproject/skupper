@@ -5,32 +5,20 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"reflect"
 	"strings"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/skupperproject/skupper/internal/kube/site/labels"
 	"github.com/skupperproject/skupper/internal/kube/watchers"
 	skupperv2alpha1 "github.com/skupperproject/skupper/pkg/apis/skupper/v2alpha1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 )
 
 type ControllerContext interface {
 	IsControlled(namespace string) bool
 	SnapshotMetadata(namespace string) *labels.LabelsAndAnnotations
-	SetLabels(namespace string, name string, kind string, labels map[string]string) bool
-	SetAnnotations(namespace string, name string, kind string, annotations map[string]string) bool
-}
-
-type CertificateManager interface {
-	EnsureCA(namespace string, name string, subject string, refs []metav1.OwnerReference) error
-	Ensure(namespace string, name string, ca string, subject string, hosts []string, client bool, server bool, refs []metav1.OwnerReference) error
 }
 
 type CertificateManagerImpl struct {
@@ -39,15 +27,12 @@ type CertificateManagerImpl struct {
 	processor          *watchers.EventProcessor
 	context            ControllerContext
 	logger             *slog.Logger
-	// Authoring-only write-through view. A nil entry requires a live refresh;
-	// an absent entry uses the informer. Reconciliation never reads this map.
-	authored map[string]*skupperv2alpha1.Certificate
 	// tests inject a fake clock.
 	now func() time.Time
 }
 
 func NewCertificateManager(processor *watchers.EventProcessor) *CertificateManagerImpl {
-	return &CertificateManagerImpl{processor: processor, logger: slog.Default(), authored: map[string]*skupperv2alpha1.Certificate{}, now: time.Now}
+	return &CertificateManagerImpl{processor: processor, logger: slog.Default(), now: time.Now}
 }
 
 func (m *CertificateManagerImpl) SetControllerContext(context ControllerContext) { m.context = context }
@@ -55,19 +40,6 @@ func (m *CertificateManagerImpl) SetControllerContext(context ControllerContext)
 func (m *CertificateManagerImpl) BindCaches(certificates *watchers.CertificateWatcher, secrets *watchers.SecretWatcher) {
 	m.certificateWatcher = certificates
 	m.secretWatcher = secrets
-}
-
-// ObserveAuthored deprecated - remove with Ensure
-func (m *CertificateManagerImpl) ObserveAuthored(key string, observed *skupperv2alpha1.Certificate) {
-	if written, ok := m.authored[key]; ok {
-		if observed == nil || (written != nil && reflect.DeepEqual(written, observed)) {
-			delete(m.authored, key)
-		} else {
-			// This may be an external change or an intermediate observation
-			// predating our latest write. Do not guess.
-			m.authored[key] = nil
-		}
-	}
 }
 
 func (m *CertificateManagerImpl) isControlled(namespace string) bool {
@@ -180,108 +152,6 @@ func (r certificateActionResult) logMessage(key string) string {
 	return completed
 }
 
-func (m *CertificateManagerImpl) EnsureCA(namespace, name, subject string, refs []metav1.OwnerReference) error {
-	return m.ensure(namespace, name, skupperv2alpha1.CertificateSpec{Subject: subject, Signing: true}, refs)
-}
-
-func (m *CertificateManagerImpl) Ensure(namespace, name, ca, subject string, hosts []string, client, server bool, refs []metav1.OwnerReference) error {
-	return m.ensure(namespace, name, skupperv2alpha1.CertificateSpec{Ca: ca, Subject: subject, Hosts: hosts, Client: client, Server: server}, refs)
-}
-
-var compareSpecUnordered = []cmp.Option{cmpopts.EquateEmpty(), cmpopts.SortSlices(func(a, b string) bool { return a < b })}
-
-// Authoring reads its own writes until informer notifications acknowledge them.
-// Cache misses and ambiguous notifications use the API; settled no-ops do not.
-func (m *CertificateManagerImpl) authoringCertificate(namespace, name string) (*skupperv2alpha1.Certificate, error) {
-	key := namespace + "/" + name
-	if written, ok := m.authored[key]; ok {
-		if written != nil {
-			return written.DeepCopy(), nil
-		}
-	} else if m.certificateWatcher != nil {
-		observed, err := m.certificateWatcher.Get(key)
-		if err != nil || observed != nil {
-			return observed.DeepCopy(), err
-		}
-	}
-	current, err := m.processor.GetSkupperClient().SkupperV2alpha1().Certificates(namespace).Get(context.Background(), name, metav1.GetOptions{})
-	if err == nil {
-		m.authored[key] = current.DeepCopy()
-	}
-	return current, err
-}
-
-func (m *CertificateManagerImpl) ensure(namespace, name string, spec skupperv2alpha1.CertificateSpec, refs []metav1.OwnerReference) error {
-	key := namespace + "/" + name
-	client := m.processor.GetSkupperClient().SkupperV2alpha1().Certificates(namespace)
-	current, err := m.authoringCertificate(namespace, name)
-	if apierrors.IsNotFound(err) {
-		cert := &skupperv2alpha1.Certificate{
-			TypeMeta: metav1.TypeMeta{APIVersion: "skupper.io/v2alpha1", Kind: "Certificate"},
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, OwnerReferences: refs,
-				Labels: map[string]string{"internal.skupper.io/certificate": "true"}, Annotations: map[string]string{}},
-			Spec: spec,
-		}
-		newOwnerMapping(refs, spec.Hosts).ApplyMetadata(cert)
-		m.applyMetadata(namespace, name, "Certificate", &cert.ObjectMeta)
-		created, err := client.Create(context.Background(), cert, metav1.CreateOptions{})
-		m.authored[key] = nil
-		if err == nil {
-			m.authored[key] = created.DeepCopy()
-		}
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	ownerMap := certificateToOwnerMapping(current)
-	if !ownerMap.IsControlled {
-		return fmt.Errorf("certificate %q exists but is not controlled by skupper", name)
-	}
-	changed := mergeOwnerReferences(&current.ObjectMeta, refs)
-	for _, ref := range refs {
-		ownerMap.PerOwnerHosts[string(ref.UID)] = append([]string(nil), spec.Hosts...)
-	}
-	if ownerMap.ApplyMetadata(current) {
-		changed = true
-	}
-	if len(current.OwnerReferences) > 1 {
-		spec.Subject = current.Spec.Subject
-	}
-	spec.Hosts = ownerMap.CombinedHosts()
-	if !cmp.Equal(spec, current.Spec, compareSpecUnordered...) {
-		current.Spec = spec
-		changed = true
-	}
-	if m.applyMetadata(namespace, name, "Certificate", &current.ObjectMeta) {
-		changed = true
-	}
-	if !changed {
-		return nil
-	}
-	updated, err := client.Update(context.Background(), current, metav1.UpdateOptions{})
-	m.authored[key] = nil
-	if err == nil {
-		m.authored[key] = updated.DeepCopy()
-	}
-	return err
-}
-
-func (m *CertificateManagerImpl) applyMetadata(namespace, name, kind string, meta *metav1.ObjectMeta) bool {
-	if m.context == nil {
-		return false
-	}
-	if meta.Labels == nil {
-		meta.Labels = map[string]string{}
-	}
-	if meta.Annotations == nil {
-		meta.Annotations = map[string]string{}
-	}
-	labels := m.context.SetLabels(namespace, name, kind, meta.Labels)
-	annotations := m.context.SetAnnotations(namespace, name, kind, meta.Annotations)
-	return labels || annotations
-}
-
 func isSecretControlled(secret *corev1.Secret) bool {
 	if _, ok := secret.Annotations[annotationKeySkupperControlled]; ok {
 		return true
@@ -296,19 +166,4 @@ func isSecretControlled(secret *corev1.Secret) bool {
 
 func ownerReferences(cert *skupperv2alpha1.Certificate) []metav1.OwnerReference {
 	return []metav1.OwnerReference{{Kind: "Certificate", APIVersion: "skupper.io/v2alpha1", Name: cert.Name, UID: cert.UID}}
-}
-
-func mergeOwnerReferences(obj *metav1.ObjectMeta, added []metav1.OwnerReference) bool {
-	changed := false
-	byUID := map[types.UID]metav1.OwnerReference{}
-	for _, ref := range obj.OwnerReferences {
-		byUID[ref.UID] = ref
-	}
-	for _, ref := range added {
-		if actual, ok := byUID[ref.UID]; !ok || actual != ref {
-			obj.OwnerReferences = append(obj.OwnerReferences, ref)
-			changed = true
-		}
-	}
-	return changed
 }

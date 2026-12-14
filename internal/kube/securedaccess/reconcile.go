@@ -141,22 +141,34 @@ func (m *SecuredAccessManager) snapshot(key string) (accessSnapshot, error) {
 		}
 	}
 	if w.Routes != nil {
-		for _, o := range w.Routes.List() {
-			if o.Namespace == ns && ((s.accessType == ACCESS_TYPE_ROUTE && portNames[o.Name]) || accessOwner(o, name) != "") {
+		objects, err := w.Routes.ListNamespace(ns)
+		if err != nil {
+			return s, err
+		}
+		for _, o := range objects {
+			if (s.accessType == ACCESS_TYPE_ROUTE && portNames[o.Name]) || accessOwner(o, name) != "" {
 				s.routes[o.Name] = o.DeepCopy()
 			}
 		}
 	}
 	if w.HTTPProxies != nil {
-		for _, o := range w.HTTPProxies.List() {
-			if o.GetNamespace() == ns && ((s.accessType == ACCESS_TYPE_CONTOUR_HTTP_PROXY && portNames[o.GetName()]) || accessOwner(o, name) != "") {
+		objects, err := w.HTTPProxies.ListNamespace(ns)
+		if err != nil {
+			return s, err
+		}
+		for _, o := range objects {
+			if (s.accessType == ACCESS_TYPE_CONTOUR_HTTP_PROXY && portNames[o.GetName()]) || accessOwner(o, name) != "" {
 				s.proxies[o.GetName()] = o.DeepCopy()
 			}
 		}
 	}
 	if w.TLSRoutes != nil {
-		for _, o := range w.TLSRoutes.List() {
-			if o.GetNamespace() == ns && ((s.accessType == ACCESS_TYPE_GATEWAY && portNames[o.GetName()]) || accessOwner(o, name) != "") {
+		objects, err := w.TLSRoutes.ListNamespace(ns)
+		if err != nil {
+			return s, err
+		}
+		for _, o := range objects {
+			if (s.accessType == ACCESS_TYPE_GATEWAY && portNames[o.GetName()]) || accessOwner(o, name) != "" {
 				s.tlsRoutes[o.GetName()] = o.DeepCopy()
 			}
 		}

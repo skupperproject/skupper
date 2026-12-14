@@ -3,6 +3,7 @@
 package watchers
 
 import (
+	"errors"
 	"log/slog"
 	"time"
 
@@ -36,6 +37,9 @@ import (
 	skupperv2alpha1interfaces "github.com/skupperproject/skupper/pkg/generated/client/informers/externalversions/internalinterfaces"
 	skupperv2alpha1informer "github.com/skupperproject/skupper/pkg/generated/client/informers/externalversions/skupper/v2alpha1"
 )
+
+// ErrObservationPending requests a retry while required caches synchronize.
+var ErrObservationPending = errors.New("observation pending")
 
 // ResourceChange is the form in which events are added to the
 // EventProcessor's work queue. Each ResourceChange event has a key
@@ -221,7 +225,11 @@ func (c *EventProcessor) process() bool {
 		err := evt.Handler.Handle(evt)
 		if err != nil {
 			hasError = true
-			c.logger.Error("Error while handling event",
+			log, message := c.logger.Error, "Error while handling event"
+			if errors.Is(err, ErrObservationPending) {
+				log, message = c.logger.Debug, "Waiting for observations"
+			}
+			log(message,
 				slog.String("errorKey", c.errorKey),
 				slog.String("eventDescription", evt.Handler.Describe(evt)),
 				slog.Any("error", err))
@@ -325,11 +333,15 @@ func addEventProcessorWatcher[T runtime.Object](c *EventProcessor, handler Handl
 }
 
 // Watches for ConfigMap related events matching options and invokes the handler function accordingly.
-func (c *EventProcessor) WatchConfigMaps(options internalinterfaces.TweakListOptionsFunc, namespace string, handler ConfigMapHandler) *ConfigMapWatcher {
+func (c *EventProcessor) WatchConfigMaps(options internalinterfaces.TweakListOptionsFunc, namespace string, handler ConfigMapHandler, resync ...time.Duration) *ConfigMapWatcher {
+	period := c.resync
+	if len(resync) > 0 {
+		period = resync[0]
+	}
 	informer := corev1informer.NewFilteredConfigMapInformer(
 		c.client,
 		namespace,
-		c.resync,
+		period,
 		cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
 		options)
 	return addEventProcessorWatcher(c, handler, corev1.SchemeGroupVersion, informer)
@@ -355,6 +367,24 @@ func (c *EventProcessor) WatchAllSecrets(namespace string, handler SecretHandler
 	return addEventProcessorWatcher(c, handler, corev1.SchemeGroupVersion, informer)
 }
 
+// SubscribeSecrets shares the cache and lifetime, but queues an independent consumer.
+func (c *EventProcessor) SubscribeSecrets(source *SecretWatcher, name string, handler SecretHandler) *SecretWatcher {
+	watcher := NewResourceWatcher(handler, corev1.SchemeGroupVersion, source.informer)
+	source.informer.AddEventHandler(cache.FilteringResourceEventHandler{
+		FilterFunc: func(object interface{}) bool {
+			key, err := cache.DeletionHandlingMetaNamespaceKeyFunc(object)
+			if err != nil {
+				utilruntime.HandleError(err)
+				return false
+			}
+			_, current, err := cache.SplitMetaNamespaceKey(key)
+			return err == nil && current == name
+		},
+		Handler: c.newEventHandler(watcher),
+	})
+	return watcher
+}
+
 func (c *EventProcessor) WatchServices(options internalinterfaces.TweakListOptionsFunc, namespace string, handler ServiceHandler) *ServiceWatcher {
 	informer := corev1informer.NewFilteredServiceInformer(
 		c.client,
@@ -366,7 +396,9 @@ func (c *EventProcessor) WatchServices(options internalinterfaces.TweakListOptio
 	return addEventProcessorWatcher(c, handler, corev1.SchemeGroupVersion, informer)
 }
 
-func (c *EventProcessor) WatchPods(selector string, namespace string, handler PodHandler) *PodWatcher {
+// NewPodWatcher creates an observation with caller-owned lifetime.
+// It is not registered in the processor's static startup barrier.
+func (c *EventProcessor) NewPodWatcher(selector string, namespace string, handler PodHandler, transform cache.TransformFunc) *PodWatcher {
 	options := func(options *metav1.ListOptions) {
 		options.LabelSelector = selector
 	}
@@ -374,10 +406,17 @@ func (c *EventProcessor) WatchPods(selector string, namespace string, handler Po
 		c.client,
 		namespace,
 		c.resync,
-		cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc},
+		cache.Indexers{},
 		options,
 	)
-	return addEventProcessorWatcher(c, handler, corev1.SchemeGroupVersion, informer)
+	if transform != nil {
+		if err := informer.SetTransform(transform); err != nil {
+			panic(err) // The informer has not started.
+		}
+	}
+	watcher := NewResourceWatcher(handler, corev1.SchemeGroupVersion, informer)
+	informer.AddEventHandler(c.newEventHandler(watcher))
+	return watcher
 }
 
 func (c *EventProcessor) WatchContourHttpProxies(options dynamicinformer.TweakListOptionsFunc, namespace string, handler DynamicHandler) *DynamicWatcher {

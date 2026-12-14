@@ -96,7 +96,7 @@ func (b *Bindings) SetIsTlsSecretPresent(f func(string) bool) {
 }
 
 // IsTlsSecretPresent reports whether TLS material for the given secret name is available
-// (e.g. in the ProfilesWatcher cache). Empty name always returns true.
+// in its synchronized Secret inventory. Empty name always returns true.
 func (b *Bindings) IsTlsSecretPresent(secretName string) bool {
 	if secretName == "" {
 		return true

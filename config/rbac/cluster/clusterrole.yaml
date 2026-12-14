@@ -127,8 +127,9 @@ rules:
       - list
       - watch
       - create
-      - delete
       - update
+      - delete
+      - patch
   - apiGroups:
       - skupper.io
     resources:

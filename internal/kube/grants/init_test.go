@@ -85,7 +85,8 @@ func Test_Initialise(t *testing.T) {
 			}
 			controller := watchers.NewEventProcessor("Controller", client)
 
-			start := Initialise(controller, "test", metav1.NamespaceAll, &tt.config, nil, nil)
+			secrets := controller.WatchAllSecrets(metav1.NamespaceAll, nil)
+			start := Initialise(controller, "test", metav1.NamespaceAll, &tt.config, nil, nil, secrets)
 			if tt.endpoint != nil {
 				err = updateSecuredAccessEndpoint(controller, "skupper-grant-server", "test", tt.endpoint)
 				if err != nil {
@@ -100,10 +101,7 @@ func Test_Initialise(t *testing.T) {
 				assert.Assert(t, start != nil)
 				start()
 			}
-			for range tt.k8sObjects {
-				assert.Assert(t, controller.TestProcess())
-			}
-			assert.Assert(t, controller.TestProcess())
+			controller.TestProcessAll()
 
 			latest, err := client.GetSkupperClient().SkupperV2alpha1().AccessGrants("test").Get(context.TODO(), "my-grant", metav1.GetOptions{})
 			if err != nil {

@@ -9,19 +9,22 @@ import (
 
 	"github.com/skupperproject/skupper/internal/kube/watchers"
 	skupperv2alpha1 "github.com/skupperproject/skupper/pkg/apis/skupper/v2alpha1"
+	"k8s.io/client-go/tools/cache"
 )
 
 type NamespaceFilter func(string) bool
 
-func enabled(controller *watchers.EventProcessor, currentNamespace string, watchNamespace string, config *GrantConfig, generator GrantResponse, filter NamespaceFilter) *GrantsEnabled {
+func enabled(controller *watchers.EventProcessor, currentNamespace string, watchNamespace string, config *GrantConfig, generator GrantResponse, filter NamespaceFilter, secrets *watchers.SecretWatcher) *GrantsEnabled {
 	gc := &GrantsEnabled{
-		grants: newGrants(controller, generator, config.scheme(), config.BaseUrl),
-		logger: slog.New(slog.Default().Handler()).With(slog.String("component", "kube.grants.enabled")),
+		grants:     newGrants(controller, generator, config.scheme(), config.BaseUrl),
+		logger:     slog.New(slog.Default().Handler()).With(slog.String("component", "kube.grants.enabled")),
+		filter:     filter,
+		secretName: config.TlsCredentialsSecret,
 	}
 	gc.server = newServer(config.addr(), config.tlsEnabled(), gc.grants)
 
 	gc.grantWatcher = controller.WatchAccessGrants(watchNamespace, watchers.FilterByNamespace(filter, gc.grants.checkGrant))
-	gc.secretWatcher = controller.WatchSecrets(watchers.ByName(config.TlsCredentialsSecret), watchNamespace, watchers.FilterByNamespace(filter, gc.tlsCredentialsUpdated))
+	gc.secretWatcher = controller.SubscribeSecrets(secrets, gc.secretName, gc.secretChanged)
 
 	if config.AutoConfigure {
 		ac, err := newAutoConfigure(gc.securedAccessChanged, controller, currentNamespace, config)
@@ -42,6 +45,7 @@ type GrantsEnabled struct {
 	server        *Server
 	grantWatcher  *watchers.AccessGrantWatcher
 	secretWatcher *watchers.SecretWatcher
+	secretName    string
 	autoConfigure *AutoConfigure
 	started       bool
 	filter        NamespaceFilter
@@ -67,11 +71,19 @@ func (c *GrantsEnabled) recoverGrants() {
 
 func (c *GrantsEnabled) recoverSecrets() {
 	for _, secret := range c.secretWatcher.List() {
-		if c.filter != nil && !c.filter(secret.Namespace) {
-			continue
-		}
-		c.tlsCredentialsUpdated(fmt.Sprintf("%s/%s", secret.Namespace, secret.Name), secret)
+		c.secretChanged(fmt.Sprintf("%s/%s", secret.Namespace, secret.Name), secret)
 	}
+}
+
+func (c *GrantsEnabled) secretChanged(key string, secret *corev1.Secret) error {
+	namespace, name, err := cache.SplitMetaNamespaceKey(key)
+	if err != nil {
+		return err
+	}
+	if name != c.secretName || (c.filter != nil && !c.filter(namespace)) {
+		return nil
+	}
+	return c.tlsCredentialsUpdated(key, secret)
 }
 
 func (s *GrantsEnabled) securedAccessChanged(key string, se *skupperv2alpha1.SecuredAccess) error {

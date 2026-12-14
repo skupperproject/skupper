@@ -1,6 +1,8 @@
 package site
 
 import (
+	"maps"
+	"slices"
 	"strconv"
 
 	"github.com/skupperproject/skupper/internal/qdr"
@@ -51,7 +53,8 @@ func (m RouterAccessMap) desiredConnectors(targetGroups []string) []qdr.Connecto
 }
 
 func (m RouterAccessMap) findInterRouterRole() (*skupperv2alpha1.RouterAccessRole, *skupperv2alpha1.RouterAccess) {
-	for _, value := range m {
+	for _, name := range slices.Sorted(maps.Keys(m)) {
+		value := m[name]
 		if role := value.FindRole("inter-router"); role != nil {
 			return role, value
 		}

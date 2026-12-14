@@ -28,6 +28,19 @@ func NewRegistry() *Registry {
 	}
 }
 
+// Snapshot detaches sizing policy from subsequent intake updates.
+func (r *Registry) Snapshot() *Registry {
+	copy := NewRegistry()
+	copy.defaultSize = r.defaultSize
+	for name, config := range r.sizes {
+		copy.sizes[name] = config.DeepCopy()
+	}
+	for key, name := range r.names {
+		copy.names[key] = name
+	}
+	return copy
+}
+
 func (r *Registry) Update(key string, cm *corev1.ConfigMap) error {
 	if name, ok := getSizeName(cm); ok {
 		if existing, ok := r.names[key]; ok {

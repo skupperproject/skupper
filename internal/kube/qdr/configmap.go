@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"fmt"
 	"io"
+	"reflect"
 
 	"github.com/skupperproject/skupper/api/types"
 	"github.com/skupperproject/skupper/internal/qdr"
@@ -15,6 +16,28 @@ type ConfigMapWriter struct {
 	CompressionThreshold int
 }
 
+// MatchesConfigMap compares router entities rather than serialization order,
+// and checks the configured plain/compressed representation. It performs no I/O.
+func (w ConfigMapWriter) MatchesConfigMap(rc *qdr.RouterConfig, cm *corev1.ConfigMap) (bool, error) {
+	if cm == nil {
+		return false, nil
+	}
+	actual, err := GetRouterConfigData(cm)
+	if err != nil {
+		return false, err
+	}
+	desired, err := qdr.MarshalRouterConfig(*rc)
+	if err != nil {
+		return false, err
+	}
+	actualConfig, actualErr := qdr.UnmarshalRouterConfig(actual)
+	desiredConfig, desiredErr := qdr.UnmarshalRouterConfig(desired)
+	if actualErr != nil || desiredErr != nil || !reflect.DeepEqual(actualConfig, desiredConfig) {
+		return false, nil
+	}
+	return w.matchesRepresentation(desired, cm), nil
+}
+
 func (w ConfigMapWriter) WriteConfigMap(rc *qdr.RouterConfig, cm *corev1.ConfigMap) error {
 	marshalled, err := qdr.MarshalRouterConfig(*rc)
 	if err != nil {
@@ -23,17 +46,13 @@ func (w ConfigMapWriter) WriteConfigMap(rc *qdr.RouterConfig, cm *corev1.ConfigM
 	return w.writeConfigMapData(marshalled, cm)
 }
 
-func (w ConfigMapWriter) usesDesiredRepresentation(rc *qdr.RouterConfig, cm *corev1.ConfigMap) (bool, error) {
-	marshalled, err := qdr.MarshalRouterConfig(*rc)
-	if err != nil {
-		return false, err
-	}
+func (w ConfigMapWriter) matchesRepresentation(marshalled string, cm *corev1.ConfigMap) bool {
 	_, plain := cm.Data[types.TransportConfigFile]
 	_, compressed := cm.BinaryData[types.TransportConfigFileCompressed]
 	if w.CompressionThreshold > 0 && len(marshalled) >= w.CompressionThreshold {
-		return compressed && !plain, nil
+		return compressed && !plain
 	}
-	return plain && !compressed, nil
+	return plain && !compressed
 }
 
 func (w ConfigMapWriter) writeConfigMapData(marshalled string, cm *corev1.ConfigMap) error {

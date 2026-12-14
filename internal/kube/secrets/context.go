@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
+	"github.com/skupperproject/skupper/internal/qdr"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -34,11 +36,79 @@ func IsTlsCredentialSecret(secret *corev1.Secret) bool {
 }
 
 type profileContext struct {
-	ProfileName string `json:"profileName"`
-	Ordinal     uint64 `json:"ordinal"`
+	ProfileName        string `json:"profileName"`
+	Ordinal            uint64 `json:"ordinal"`
+	OldestValidOrdinal uint64 `json:"oldestValidOrdinal,omitempty"`
+	ContentSHA256      string `json:"contentSHA256,omitempty"`
 }
 
 type profileContextSet []profileContext
+
+// resolveProfileContext associates Secret content with a durable revision.
+// Persisted and config revisions set its lower bound on every call.
+// New content and legacy contexts without checksums advance the revision.
+func resolveProfileContext(secret *corev1.Secret, contexts profileContextSet, profileName string, ordinal, oldest, prior uint64) (profileContext, error) {
+	var persisted profileContext
+	found, invalid := false, false
+	for _, entry := range contexts {
+		if entry.ProfileName != profileName {
+			continue
+		}
+		invalid = invalid || found || entry.OldestValidOrdinal > entry.Ordinal
+		ordinal = max(ordinal, entry.Ordinal, entry.OldestValidOrdinal)
+		oldest = max(oldest, entry.OldestValidOrdinal)
+		persisted, found = entry, true
+	}
+	var sum [32]byte
+	updateSecretChecksum(secret, &sum)
+	contentSum := fmt.Sprintf("%x", sum)
+	next := max(ordinal, oldest)
+	if invalid || persisted.ContentSHA256 != contentSum || next > persisted.Ordinal {
+		if next == ^uint64(0) {
+			return profileContext{}, fmt.Errorf("TLS revision exhausted for profile %s", profileName)
+		}
+		next++
+	}
+	if prior <= next {
+		oldest = max(oldest, next-prior)
+	}
+	return profileContext{
+		ProfileName: profileName, Ordinal: next, OldestValidOrdinal: oldest, ContentSHA256: contentSum,
+	}, nil
+}
+
+// PlanTLSProfiles resolves revisions using the Secret and maximum observed config revisions.
+// Persist the returned Secret before publishing the profiles in router configs.
+func PlanTLSProfiles(secret *corev1.Secret, profiles map[string]qdr.SslProfile, prior uint64) (*corev1.Secret, map[string]qdr.SslProfile, error) {
+	previous, _, err := fromSecret(secret)
+	if err != nil {
+		// Rebuild unreadable context from observed config revisions and current content.
+		previous = nil
+	}
+	if override, ok := secret.Annotations[AnnotationKeyTlsPriorValidRevisions]; ok {
+		if parsed, err := strconv.ParseUint(override, 10, 64); err == nil {
+			prior = parsed
+		}
+	}
+	contexts := slices.Clone(previous)
+	resolved := make(map[string]qdr.SslProfile, len(profiles))
+	for name, profile := range profiles {
+		association, err := resolveProfileContext(secret, previous, name, profile.Ordinal, profile.OldestValidOrdinal, prior)
+		if err != nil {
+			return nil, nil, err
+		}
+		contexts = slices.DeleteFunc(contexts, func(c profileContext) bool { return c.ProfileName == name })
+		contexts = append(contexts, association)
+		profile.Ordinal = association.Ordinal
+		profile.OldestValidOrdinal = association.OldestValidOrdinal
+		resolved[name] = profile
+	}
+	copy := secret.DeepCopy()
+	if _, err := updateSecret(copy, contexts); err != nil {
+		return nil, nil, err
+	}
+	return copy, resolved, nil
+}
 
 func orderByProfileName(p1, p2 profileContext) int {
 	return strings.Compare(p1.ProfileName, p2.ProfileName)
@@ -93,8 +163,8 @@ func updateSecret(secret *corev1.Secret, context profileContextSet) (bool, error
 		return false, nil
 	}
 	slices.SortFunc(context, orderByProfileName)
-	prev, _, _ := fromSecret(secret)
-	if equivalent(prev, context) {
+	prev, _, err := fromSecret(secret)
+	if err == nil && equivalent(prev, context) {
 		return false, nil
 	}
 	raw, err := json.Marshal(context)

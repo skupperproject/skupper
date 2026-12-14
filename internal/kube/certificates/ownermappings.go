@@ -33,17 +33,6 @@ type ownerMapping struct {
 	PerOwnerHosts map[string][]string
 }
 
-func newOwnerMapping(refs []metav1.OwnerReference, hosts []string) ownerMapping {
-	mapping := ownerMapping{
-		IsControlled:  true,
-		PerOwnerHosts: make(map[string][]string),
-	}
-	for _, ref := range refs {
-		mapping.PerOwnerHosts[string(ref.UID)] = hosts
-	}
-	return mapping
-}
-
 func certificateToOwnerMapping(certificate *skupperv2alpha1.Certificate) ownerMapping {
 	result := ownerMapping{
 		PerOwnerHosts: make(map[string][]string),

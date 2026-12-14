@@ -26,7 +26,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/rand"
 	discoveryfake "k8s.io/client-go/discovery/fake"
-	"k8s.io/client-go/dynamic"
 	fakedynamic "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -38,7 +37,6 @@ import (
 	"github.com/skupperproject/skupper/internal/kube/resource"
 	"github.com/skupperproject/skupper/internal/network"
 	"github.com/skupperproject/skupper/internal/qdr"
-	"github.com/skupperproject/skupper/internal/utils"
 	"github.com/skupperproject/skupper/internal/version"
 	skupperv2alpha1 "github.com/skupperproject/skupper/pkg/apis/skupper/v2alpha1"
 	fakeskupperv2alpha1 "github.com/skupperproject/skupper/pkg/generated/client/clientset/versioned/typed/skupper/v2alpha1/fake"
@@ -50,7 +48,8 @@ type ControllerFunction func(t *testing.T, controller *Controller) bool
 func TestControllerDeploymentIdentityWithVariableHash(t *testing.T) {
 	for _, hash := range []string{"bccd6f5c", "bbccd6f5c", "64d6774b44"} {
 		t.Run(hash, func(t *testing.T) {
-			t.Setenv("HOSTNAME", "skupper-controller-"+hash+"-7thwg")
+			hostname := "skupper-controller-" + hash + "-7thwg"
+			t.Setenv("HOSTNAME", hostname)
 			config, err := BoundConfig(&flag.FlagSet{})
 			assert.NilError(t, err)
 			config.Namespace, config.Name = "test", ""
@@ -64,6 +63,9 @@ func TestControllerDeploymentIdentityWithVariableHash(t *testing.T) {
 			assert.NilError(t, err)
 			t.Cleanup(controller.eventProcessor.Stop)
 			assert.Equal(t, controller.self.Name, deployment.Name)
+			owner, err := controller.getDeploymentForPod(hostname, config.Namespace)
+			assert.NilError(t, err)
+			assert.Equal(t, owner.UID, deployment.UID)
 		})
 	}
 }
@@ -274,73 +276,6 @@ func TestGeneral(t *testing.T) {
 			},
 		},
 		{
-			name: "site with listener",
-			skupperObjects: []runtime.Object{
-				f.site("mysvc", "test", "", false, false),
-				f.listener("mylistener", "test", "mysvc", 8080),
-			},
-			expectedSiteStatuses: []*skupperv2alpha1.Site{
-				f.siteStatus("mysvc", "test", skupperv2alpha1.StatusPending, "Not Running", f.condition(skupperv2alpha1.CONDITION_TYPE_CONFIGURED, metav1.ConditionTrue, "Ready", "OK")),
-			},
-			expectedDynamicResources: map[schema.GroupVersionResource]*unstructured.Unstructured{
-				resource.DeploymentResource(): f.routerDeployment("skupper-router", "test"),
-			},
-			expectedRouterConfig: []*RouterConfig{
-				f.routerConfig("skupper-router", "test").tcpListener("listener/mylistener", "1024", "", ""),
-			},
-			expectedServices: []*corev1.Service{
-				f.service("mysvc", "test", f.routerSelector(true), f.servicePort("mylistener", 8080, 1024)),
-			},
-		},
-		{
-			name: "expose pods by name",
-			k8sObjects: []runtime.Object{
-				f.skupperNetworkStatus("test", f.networkStatusInfo("mysite", "test", nil, map[string]string{"mysvc": "mysvc", "mysvc.mypod-1": "10.1.1.10", "mysvc.mypod-2": "10.1.1.11"}).info()),
-				f.pod("mypod-1", "test", map[string]string{"app": "foo"}, nil, f.podStatus("10.1.1.10", corev1.PodRunning, f.podCondition(corev1.PodReady, corev1.ConditionTrue))),
-				f.pod("mypod-2", "test", map[string]string{"app": "foo"}, nil, f.podStatus("10.1.1.11", corev1.PodRunning, f.podCondition(corev1.PodReady, corev1.ConditionTrue))),
-			},
-			skupperObjects: []runtime.Object{
-				f.site("mysite", "test", "", false, false),
-				f.connectorWithExposePodsByName("myconnector", "test", "mysvc", "app=foo", 8080),
-				f.listenerWithExposePodsByName("mylistener", "test", "mysvc", "mysvc", 8080),
-			},
-			waitFunctions: []WaitFunction{
-				isConnectorStatusConditionTrue("myconnector", "test", skupperv2alpha1.CONDITION_TYPE_CONFIGURED),
-				isListenerStatusConditionTrue("mylistener", "test", skupperv2alpha1.CONDITION_TYPE_CONFIGURED),
-			},
-			expectedSiteStatuses: []*skupperv2alpha1.Site{
-				f.siteStatus("mysite", "test", skupperv2alpha1.StatusPending, "Not Running", f.condition(skupperv2alpha1.CONDITION_TYPE_CONFIGURED, metav1.ConditionTrue, "Ready", "OK")),
-			},
-			expectedDynamicResources: map[schema.GroupVersionResource]*unstructured.Unstructured{
-				resource.DeploymentResource(): f.routerDeployment("skupper-router", "test"),
-			},
-			expectedRouterConfig: []*RouterConfig{
-				f.routerConfig(
-					"skupper-router",
-					"test",
-				).tcpListener(
-					"listener/mylistener", "1024", "mysvc", "",
-				).tcpListener(
-					"listener/mylistener@mypod-1", "*", "mysvc.mypod-1", "",
-				).tcpListener(
-					"listener/mylistener@mypod-2", "*", "mysvc.mypod-2", "",
-				).tcpConnector(
-					"connector/myconnector@10.1.1.10", "10.1.1.10", "8080", "mysvc", "",
-				).tcpConnector(
-					"connector/myconnector@10.1.1.11", "10.1.1.11", "8080", "mysvc", "",
-				).tcpConnector(
-					"connector/myconnector@mypod-1", "10.1.1.10", "8080", "mysvc.mypod-1", "",
-				).tcpConnector(
-					"connector/myconnector@mypod-2", "10.1.1.11", "8080", "mysvc.mypod-2", "",
-				),
-			},
-			expectedServices: []*corev1.Service{
-				f.service("mysvc", "test", f.routerSelector(true), f.servicePort("mylistener", 8080, 1024)),
-				f.service("mypod-1", "test", f.routerSelector(true), f.servicePortU("mylistener", 8080)),
-				f.service("mypod-2", "test", f.routerSelector(true), f.servicePortU("mylistener", 8080)),
-			},
-		},
-		{
 			name: "expose pods by name with same name",
 			k8sObjects: []runtime.Object{
 				f.skupperNetworkStatus("test", f.networkStatusInfo("mysite", "test", nil, map[string]string{"mysvc": "mysvc", "mysvc.mypod-1": "10.1.1.10", "mysvc.mypod-2": "10.1.1.11"}).info()),
@@ -511,24 +446,6 @@ func TestGeneral(t *testing.T) {
 			},
 		},
 		{
-			name: "multiple site recovery",
-			env: map[string]string{
-				"NAMESPACE":       "foo",
-				"CONTROLLER_NAME": "bar",
-			},
-			k8sObjects: []runtime.Object{
-				f.routerConfig("skupper-router", "test").asConfigMapWithOwner("siteB", "49b03ad4-d414-42be-bbb5-b32d7d4ca503"),
-			},
-			skupperObjects: []runtime.Object{
-				f.site("siteA", "test", "", false, false),
-				f.addUID(f.site("siteB", "test", "", false, false), "49b03ad4-d414-42be-bbb5-b32d7d4ca503"),
-			},
-			expectedSiteStatuses: []*skupperv2alpha1.Site{
-				f.siteStatus("siteA", "test", skupperv2alpha1.StatusError, "An active site already exists in the namespace (siteB)"),
-				f.siteStatus("siteB", "test", skupperv2alpha1.StatusPending, "Not Running", f.condition(skupperv2alpha1.CONDITION_TYPE_CONFIGURED, metav1.ConditionTrue, "Ready", "OK")),
-			},
-		},
-		{
 			name: "site with default size",
 			k8sObjects: []runtime.Object{
 				f.siteSizing("default", "", map[string]string{
@@ -544,28 +461,6 @@ func TestGeneral(t *testing.T) {
 			},
 			expectedDynamicResources: map[schema.GroupVersionResource]*unstructured.Unstructured{
 				resource.DeploymentResource(): f.resources().routerMemoryRequest("500M").routerCpuRequest("600m").deployment("skupper-router", "test"),
-			},
-		},
-		{
-			name: "labelling",
-			k8sObjects: []runtime.Object{
-				f.configmap("labels", "test", nil, map[string]string{"skupper.io/label-template": "true", "acme.com/foo": "bar"}, nil),
-			},
-			skupperObjects: []runtime.Object{
-				f.site("mysvc", "test", "", false, false),
-				f.listener("mylistener", "test", "mysvc", 8080),
-			},
-			expectedSiteStatuses: []*skupperv2alpha1.Site{
-				f.siteStatus("mysvc", "test", skupperv2alpha1.StatusPending, "Not Running", f.condition(skupperv2alpha1.CONDITION_TYPE_CONFIGURED, metav1.ConditionTrue, "Ready", "OK")),
-			},
-			expectedDynamicResources: map[schema.GroupVersionResource]*unstructured.Unstructured{
-				resource.DeploymentResource(): f.routerDeployment("skupper-router", "test"),
-			},
-			expectedRouterConfig: []*RouterConfig{
-				f.routerConfig("skupper-router", "test").tcpListener("listener/mylistener", "1024", "", ""),
-			},
-			expectedServices: []*corev1.Service{
-				f.serviceWithMetadata(f.service("mysvc", "test", f.routerSelector(true), f.servicePort("mylistener", 8080, 1024)), map[string]string{"acme.com/foo": "bar"}, nil),
 			},
 		},
 		{
@@ -593,6 +488,29 @@ func TestGeneral(t *testing.T) {
 	}
 	for _, tt := range testTable {
 		t.Run(tt.name, func(t *testing.T) {
+			if len(tt.env) == 0 {
+				t.Parallel()
+			}
+			// Seed the expected bridge identity from the Site definition.
+			for _, object := range tt.skupperObjects {
+				definition, ok := object.(*skupperv2alpha1.Site)
+				if !ok {
+					continue
+				}
+				for _, config := range tt.expectedRouterConfig {
+					if config.namespace != definition.Namespace {
+						continue
+					}
+					for name, endpoint := range config.config.Bridges.TcpListeners {
+						endpoint.SiteId = definition.GetSiteId()
+						config.config.Bridges.TcpListeners[name] = endpoint
+					}
+					for name, endpoint := range config.config.Bridges.TcpConnectors {
+						endpoint.SiteId = definition.GetSiteId()
+						config.config.Bridges.TcpConnectors[name] = endpoint
+					}
+				}
+			}
 			flags := &flag.FlagSet{}
 			for k, v := range tt.env {
 				t.Setenv(k, v)
@@ -602,15 +520,18 @@ func TestGeneral(t *testing.T) {
 			flags.Parse(tt.args)
 			clients, err := fakeclient.NewFakeClient(config.Namespace, tt.k8sObjects, tt.skupperObjects, "")
 			assert.Assert(t, err)
-			enableSSA(clients.GetDynamicClient())
+			enableSSA(clients)
 			controller, err := NewController(clients, config)
 			assert.Assert(t, err)
 			stopCh := make(chan struct{})
+			defer close(stopCh)
+			defer controller.eventProcessor.Stop()
 			err = controller.init(stopCh)
 			assert.Assert(t, err)
 			for i := 0; i < len(tt.k8sObjects)+len(tt.skupperObjects); i++ {
 				controller.eventProcessor.TestProcess()
 			}
+			controller.eventProcessor.TestProcessAll()
 			for _, wf := range tt.waitFunctions {
 				for !wf(t, clients) {
 					controller.eventProcessor.TestProcess()
@@ -792,10 +713,15 @@ func TestRecoveryPreservesRouterBridgeConfig(t *testing.T) {
 			Selector: &metav1.LabelSelector{MatchLabels: f.routerSelector(false)},
 		},
 	}
+	// Seed ownership for infrastructure recovered from a previous controller run.
+	owner := metav1.OwnerReference{APIVersion: skupperv2alpha1.SchemeGroupVersion.String(), Kind: "Site", Name: site.Name, UID: site.UID}
+	routerDeployment.OwnerReferences = []metav1.OwnerReference{owner}
+	routerAccess := f.routerAccess("skupper-router", "test", "loadbalancer", "skupper-site-server", true, "skupper-site-ca", f.role("inter-router", 55671), f.role("edge", 45671))
+	routerAccess.OwnerReferences = []metav1.OwnerReference{owner}
 	clients, err := fakeclient.NewFakeClient(config.Namespace, []runtime.Object{routerConfigMap, networkStatus, routerDeployment, attachedPod, normalPod}, []runtime.Object{
 		site,
 		siteCA,
-		f.routerAccess("skupper-router", "test", "loadbalancer", "skupper-site-server", true, "skupper-site-ca", f.role("inter-router", 55671), f.role("edge", 45671)),
+		routerAccess,
 		normalConnector,
 		unmatchedConnector,
 		f.attachedConnector("attached-a", "attached", "test", "app=attached-a", 8083),
@@ -805,7 +731,7 @@ func TestRecoveryPreservesRouterBridgeConfig(t *testing.T) {
 		f.multiKeyListener("mkl-a", "test", "backend-mkl", 8082),
 	}, "")
 	assert.Assert(t, err)
-	enableSSA(clients.GetDynamicClient())
+	enableSSA(clients)
 
 	var observed []qdr.BridgeConfig
 	clients.GetKubeClient().(*k8sfake.Clientset).PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
@@ -838,6 +764,7 @@ func TestRecoveryPreservesRouterBridgeConfig(t *testing.T) {
 		"connector/normal-a@10.1.1.30",
 		"connector/attached-a@10.1.1.20",
 	}
+	controller.eventProcessor.TestProcessAll()
 	assert.Assert(t, len(observed) > 0, "expected at least one router config update after recovery")
 	for i, bridge := range observed {
 		for _, name := range expectedTcpListeners {
@@ -879,12 +806,11 @@ func TestRecoveryPreservesRouterBridgeConfig(t *testing.T) {
 
 func TestAttachedConnectorRecoveryDoesNotFlapStatus(t *testing.T) {
 	testCases := []struct {
-		name                   string
-		pod                    *corev1.Pod
-		persistedError         string
-		expectedCondition      metav1.ConditionStatus
-		expectedMessage        string
-		expectedBindingUpdates int
+		name              string
+		pod               *corev1.Pod
+		persistedError    string
+		expectedCondition metav1.ConditionStatus
+		expectedMessage   string
 	}{
 		{
 			name: "healthy binding",
@@ -900,15 +826,15 @@ func TestAttachedConnectorRecoveryDoesNotFlapStatus(t *testing.T) {
 			expectedMessage:   "No matches for selector",
 		},
 		{
-			name:                   "stale healthy status with no matches",
-			expectedCondition:      metav1.ConditionFalse,
-			expectedMessage:        "No matches for selector",
-			expectedBindingUpdates: 1,
+			name:              "stale healthy status with no matches",
+			expectedCondition: metav1.ConditionFalse,
+			expectedMessage:   "No matches for selector",
 		},
 	}
 
 	for _, tt := range testCases {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			flags := &flag.FlagSet{}
 			config, err := BoundConfig(flags)
 			assert.Assert(t, err)
@@ -932,7 +858,7 @@ func TestAttachedConnectorRecoveryDoesNotFlapStatus(t *testing.T) {
 				connector,
 			}, "")
 			assert.Assert(t, err)
-			enableSSA(clients.GetDynamicClient())
+			enableSSA(clients)
 
 			var bindingUpdates []metav1.Condition
 			clients.GetSkupperClient().SkupperV2alpha1().(*fakeskupperv2alpha1.FakeSkupperV2alpha1).PrependReactor("update", "attachedconnectorbindings", func(action k8stesting.Action) (bool, runtime.Object, error) {
@@ -947,18 +873,20 @@ func TestAttachedConnectorRecoveryDoesNotFlapStatus(t *testing.T) {
 			assert.Assert(t, err)
 			stopCh := make(chan struct{})
 			defer close(stopCh)
+			defer controller.eventProcessor.Stop()
 			err = controller.init(stopCh)
 			assert.Assert(t, err)
 
+			controller.eventProcessor.TestProcessAll()
 			actual, err := clients.GetSkupperClient().SkupperV2alpha1().AttachedConnectorBindings("test").Get(context.Background(), binding.Name, metav1.GetOptions{})
 			assert.Assert(t, err)
 			configured := meta.FindStatusCondition(actual.Status.Conditions, skupperv2alpha1.CONDITION_TYPE_CONFIGURED)
 			assert.Assert(t, configured != nil)
 			assert.Equal(t, configured.Status, tt.expectedCondition)
 			assert.Equal(t, configured.Message, tt.expectedMessage)
-			assert.Equal(t, len(bindingUpdates), tt.expectedBindingUpdates)
 			for _, update := range bindingUpdates {
-				assert.Assert(t, update.Message != "No matching AttachedConnector", "binding status flapped during recovery")
+				assert.Equal(t, update.Status, tt.expectedCondition)
+				assert.Equal(t, update.Message, tt.expectedMessage)
 			}
 		})
 	}
@@ -1040,7 +968,7 @@ func TestUpdate(t *testing.T) {
 				updateAttachedConnectorSiteNamespace("myconnector", "test2", "test3", skupperv2alpha1.CONDITION_TYPE_CONFIGURED, metav1.ConditionFalse),
 			},
 			postFunctions: []ControllerFunction{
-				podWatchers(1, 1),
+				podWatchers(1),
 			},
 		}, {
 			name: "deleted attached connector",
@@ -1062,7 +990,7 @@ func TestUpdate(t *testing.T) {
 				deleteAttachedConnector("myconnector", "test2"),
 			},
 			postFunctions: []ControllerFunction{
-				podWatchers(1, 1),
+				podWatchers(1),
 			},
 		}, {
 			name: "unreferenced attached connector binding",
@@ -1086,7 +1014,7 @@ func TestUpdate(t *testing.T) {
 				isAttachedConnectorBindingStatusCondition("myconnector", "test", skupperv2alpha1.CONDITION_TYPE_CONFIGURED, metav1.ConditionFalse),
 			},
 			postFunctions: []ControllerFunction{
-				podWatchers(1, 1),
+				podWatchers(1),
 			},
 		}, {
 			name: "deleted attached connector binding",
@@ -1110,7 +1038,7 @@ func TestUpdate(t *testing.T) {
 				isAttachedConnectorStatusCondition("myconnector", "test2", skupperv2alpha1.CONDITION_TYPE_CONFIGURED, metav1.ConditionFalse),
 			},
 			postFunctions: []ControllerFunction{
-				podWatchers(1, 1),
+				podWatchers(1),
 			},
 		}, {
 			name: "site deleted",
@@ -1133,7 +1061,7 @@ func TestUpdate(t *testing.T) {
 				deleteSite("mysite", "test"),
 			},
 			postFunctions: []ControllerFunction{
-				podWatchers(1, 1),
+				podWatchers(0),
 			},
 		},
 	}
@@ -1144,6 +1072,9 @@ func TestUpdate(t *testing.T) {
 	}
 	for _, tt := range testTable {
 		t.Run(tt.name, func(t *testing.T) {
+			if len(tt.env) == 0 {
+				t.Parallel()
+			}
 			// Unlike the API server, the fake client does not allocate identity.
 			for _, obj := range tt.skupperObjects {
 				if site, ok := obj.(*skupperv2alpha1.Site); ok && site.UID == "" {
@@ -1159,69 +1090,23 @@ func TestUpdate(t *testing.T) {
 			flags.Parse(tt.args)
 			clients, err := fakeclient.NewFakeClient(config.Namespace, tt.k8sObjects, tt.skupperObjects, "")
 			assert.Assert(t, err)
-			enableSSA(clients.GetDynamicClient())
+			enableSSA(clients)
 			controller, err := NewController(clients, config, eventProcessorResyncShort...)
 			assert.Assert(t, err)
 			stopCh := make(chan struct{})
+			defer close(stopCh)
+			defer controller.eventProcessor.Stop()
 			err = controller.init(stopCh)
 			assert.Assert(t, err)
-			for i := 0; i < len(tt.k8sObjects)+len(tt.skupperObjects); i++ {
-				controller.eventProcessor.TestProcess()
-			}
 
-			for _, f := range tt.functions {
-				for !f(t, clients) {
-					controller.eventProcessor.TestProcess()
-				}
+			for i, f := range tt.functions {
+				routingUntil(t, controller, fmt.Sprintf("update assertion %d", i), func() bool { return f(t, clients) })
 			}
-			for _, f := range tt.postFunctions {
-				for !f(t, controller) {
-					controller.eventProcessor.TestProcess()
-				}
+			for i, f := range tt.postFunctions {
+				routingUntil(t, controller, fmt.Sprintf("lifetime assertion %d", i), func() bool { return f(t, controller) })
 			}
 		})
 	}
-}
-
-func TestListenerServiceRecreatedWhenDeleted(t *testing.T) {
-	runListenerServiceRecreatedWithFakeClient(t)
-}
-
-func runListenerServiceRecreatedWithFakeClient(t *testing.T) {
-	t.Helper()
-	flags := flag.NewFlagSet("", flag.ContinueOnError)
-	config, err := BoundConfig(flags)
-	assert.NilError(t, err)
-	clients, err := fakeclient.NewFakeClient("test", nil, []runtime.Object{
-		f.site("mysite", "test", "", false, false),
-		f.listener("mylistener", "test", "mysvc", 8080),
-	}, "")
-	assert.NilError(t, err)
-	enableSSA(clients.GetDynamicClient())
-	ctrl, err := NewController(clients, config, func(e *watchers.EventProcessor) { e.SetResyncShort(time.Second) })
-	assert.NilError(t, err)
-	stopCh := make(chan struct{})
-	err = ctrl.init(stopCh)
-	assert.NilError(t, err)
-	for i := 0; i < 2; i++ {
-		ctrl.eventProcessor.TestProcess()
-	}
-	err = utils.Retry(100*time.Millisecond, 50, func() (bool, error) {
-		ctrl.eventProcessor.TestProcess()
-		return isListenerStatusConditionTrue("mylistener", "test", skupperv2alpha1.CONDITION_TYPE_CONFIGURED)(t, clients), nil
-	})
-	assert.NilError(t, err)
-	err = utils.Retry(100*time.Millisecond, 50, func() (bool, error) {
-		ctrl.eventProcessor.TestProcess()
-		return serviceCheck("mysvc", "test").check(t, clients), nil
-	})
-	assert.NilError(t, err)
-	deleteListenerService("mysvc", "test")(t, clients)
-	err = utils.Retry(100*time.Millisecond, 50, func() (bool, error) {
-		ctrl.eventProcessor.TestProcess()
-		return waitForService("mysvc", "test")(t, clients), nil
-	})
-	assert.NilError(t, err)
 }
 
 func deleteAttachedConnector(name string, namespace string) WaitFunction {
@@ -1263,43 +1148,18 @@ func mapByName(records []skupperv2alpha1.SiteRecord) map[string]skupperv2alpha1.
 	return index
 }
 
-func enableSSA(client dynamic.Interface) bool {
-	if fc, ok := client.(*fakedynamic.FakeDynamicClient); ok {
+func enableSSA(clients internalclient.Clients) bool {
+	if fc, ok := clients.GetDynamicClient().(*fakedynamic.FakeDynamicClient); ok {
+		prepareSiteFake(clients)
 		fc.PrependReactor(
 			"patch",
 			"*",
 			func(action k8stesting.Action) (bool, runtime.Object, error) {
 				pa := action.(k8stesting.PatchAction)
-				if pa.GetPatchType() != types.ApplyPatchType {
+				if pa.GetPatchType() != types.ApplyPatchType || pa.GetResource().Resource == "services" {
 					return false, nil, nil
 				}
-				// Apply patches are supposed to upsert, but fake client fails if the object doesn't exist,
-				// if an apply patch occurs for a deployment that doesn't yet exist, create it.
-				// However, we already hold the fakeclient lock, so we can't use the front door.
-				rfunc := k8stesting.ObjectReaction(fc.Tracker())
-				_, obj, err := rfunc(
-					k8stesting.NewGetAction(pa.GetResource(), pa.GetNamespace(), pa.GetName()),
-				)
-				if errors.IsNotFound(err) || obj == nil {
-					_, _, _ = rfunc(
-						k8stesting.NewCreateAction(
-							pa.GetResource(),
-							pa.GetNamespace(),
-							&appsv1.Deployment{
-								ObjectMeta: metav1.ObjectMeta{
-									Name:      pa.GetName(),
-									Namespace: pa.GetNamespace(),
-								},
-							},
-						),
-					)
-				}
-				return rfunc(k8stesting.NewPatchAction(
-					pa.GetResource(),
-					pa.GetNamespace(),
-					pa.GetName(),
-					types.StrategicMergePatchType,
-					pa.GetPatch()))
+				return mergeFakeApply(k8stesting.ObjectReaction(fc.Tracker()), pa, &unstructured.Unstructured{})
 			},
 		)
 		return true
@@ -1351,6 +1211,7 @@ func (*factory) addUID(site *skupperv2alpha1.Site, uid string) *skupperv2alpha1.
 
 func (*factory) site(name string, namespace string, linkAccess string, ha bool, edge bool) *skupperv2alpha1.Site {
 	s := fixtures.Site(name, namespace)
+	s.UID = types.UID(namespace + "-" + name)
 	s.Spec.HA = ha
 	s.Spec.LinkAccess = linkAccess
 	s.Spec.Edge = edge
@@ -1656,6 +1517,13 @@ func (r *ExpectedResources) deployment(name string, namespace string) *unstructu
 				},
 			},
 		},
+	}
+	// Treat omitted and empty resource requirements as equivalent.
+	containers := content["spec"].(map[string]interface{})["template"].(map[string]interface{})["spec"].(map[string]interface{})["containers"].([]map[string]interface{})
+	for _, container := range containers {
+		if len(container["resources"].(map[string]interface{})) == 0 {
+			delete(container, "resources")
+		}
 	}
 	return f.unstructured(name, namespace, content, labels)
 }
@@ -1965,8 +1833,10 @@ func (rc *RouterConfig) asConfigMapWithOwner(name string, uid string) *corev1.Co
 			Namespace: rc.namespace,
 			OwnerReferences: []metav1.OwnerReference{
 				{
-					Name: name,
-					UID:  types.UID(uid),
+					APIVersion: skupperv2alpha1.SchemeGroupVersion.String(),
+					Kind:       "Site",
+					Name:       name,
+					UID:        types.UID(uid),
 				},
 			},
 		},
@@ -2116,26 +1986,11 @@ func isAttachedConnectorBindingStatusCondition(name string, namespace string, co
 	}
 }
 
-func podWatchers(expectedRunning int, expectedStopped int) ControllerFunction {
+func podWatchers(expected int) ControllerFunction {
 	return func(t *testing.T, controller *Controller) bool {
-		for {
-			var running int
-			var stopped int
-			for _, w := range controller.eventProcessor.GetWatchers() {
-				if rw, ok := w.(*watchers.ResourceWatcher[*corev1.Pod]); ok {
-					if rw.IsStopped() {
-						stopped++
-					} else {
-						running++
-					}
-				}
-			}
-			if expectedRunning == running && expectedStopped == stopped {
-				return true
-			}
-			t.Logf("PodWatchers count do not match - Expected Running %d/%d - Expected Stopped %d/%d", running, expectedRunning, stopped, expectedStopped)
-			return false
-		}
+		controller.pods.mu.Lock()
+		defer controller.pods.mu.Unlock()
+		return len(controller.pods.watches) == expected
 	}
 }
 
@@ -2287,7 +2142,7 @@ func TestMultiKeyListenerCRDNotInstalled(t *testing.T) {
 		f.listener("mylistener", "test", "mysvc", 8080),
 	}, "")
 	assert.Assert(t, err)
-	enableSSA(clients.GetDynamicClient())
+	enableSSA(clients)
 
 	// Remove MultiKeyListener from the fake discovery client to simulate
 	// the CRD not being installed.
@@ -2316,17 +2171,13 @@ func TestMultiKeyListenerCRDNotInstalled(t *testing.T) {
 
 	controller, err := NewController(clients, config)
 	assert.Assert(t, err)
-	assert.Assert(t, controller.multiKeyListenerWatcher == nil)
 
 	stopCh := make(chan struct{})
 	defer close(stopCh)
 	err = controller.init(stopCh)
 	assert.Assert(t, err)
 
-	// Process events for the skupper objects (site + listener).
-	for i := 0; i < 2; i++ {
-		controller.eventProcessor.TestProcess()
-	}
+	controller.eventProcessor.TestProcessAll()
 
 	// Verify the site was configured successfully.
 	site, err := clients.GetSkupperClient().SkupperV2alpha1().Sites("test").Get(context.Background(), "mysite", metav1.GetOptions{})

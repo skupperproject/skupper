@@ -44,7 +44,9 @@ func (p *PortMapping) recovered(key string, portstr string) {
 	p.mappings[key] = port
 }
 
-func portMappingKey(listener TcpEndpoint) string {
+// PortMappingKey identifies the durable allocation represented by a bridge
+// listener, including qualified per-target addresses and MultiKeyListeners.
+func PortMappingKey(listener TcpEndpoint) string {
 	if strings.HasPrefix(listener.Name, TcpListenerNamePrefix) {
 		name := strings.TrimPrefix(listener.Name, TcpListenerNamePrefix)
 		if strings.Contains(name, "@") && listener.Address != "" {
@@ -70,7 +72,7 @@ func RecoverPortMapping(config *RouterConfig) *PortMapping {
 		}
 
 		for _, listener := range config.Bridges.TcpListeners {
-			mapping.recovered(portMappingKey(listener), listener.Port)
+			mapping.recovered(PortMappingKey(listener), listener.Port)
 		}
 	}
 	return mapping

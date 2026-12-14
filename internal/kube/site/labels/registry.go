@@ -105,6 +105,13 @@ func (l *LabelsAndAnnotations) ApplyObjectMetadata(namespace, name, kind string,
 	return applied
 }
 
+// ApplyPodObjectMetadata is the pod-template counterpart of ApplyObjectMetadata.
+func (l *LabelsAndAnnotations) ApplyPodObjectMetadata(namespace, name, kind string, meta *metav1.ObjectMeta) metav1.ObjectMeta {
+	applied := metav1.ObjectMeta{Labels: map[string]string{}, Annotations: map[string]string{}}
+	l.setObjectMetadata(namespace, name, kind, meta, true, &applied)
+	return applied
+}
+
 func (l *LabelsAndAnnotations) setObjectMetadata(namespace string, name string, kind string, meta *metav1.ObjectMeta, requireIncludePods bool, applied *metav1.ObjectMeta) bool {
 	if meta == nil {
 		return false

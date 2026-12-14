@@ -1,9 +1,12 @@
 package watchers
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -345,6 +348,7 @@ func node(name string) *corev1.Node {
 type stubErrResourceChangeHandler struct {
 	CallCount int
 	failUntil int
+	err       error
 	onCall    func(ResourceChange)
 }
 
@@ -354,6 +358,9 @@ func (s *stubErrResourceChangeHandler) Handle(e ResourceChange) error {
 		s.onCall(e)
 	}
 	if s.CallCount <= s.failUntil {
+		if s.err != nil {
+			return s.err
+		}
 		return fmt.Errorf("Handler failed %d", s.CallCount)
 	}
 	return nil
@@ -368,17 +375,32 @@ func (stubErrResourceChangeHandler) Kind() string {
 
 func TestProcessRequeueLimit(t *testing.T) {
 	client, _ := fakeclient.NewFakeClient("test", nil, nil, "")
-	processor := NewEventProcessor("tester", client)
-	processor.queue = workqueue.NewNamedRateLimitingQueue(workqueue.NewItemFastSlowRateLimiter(0, time.Microsecond, 10), "testing")
-	stubHandler := stubErrResourceChangeHandler{failUntil: 6}
-	eventsIn := processor.newEventHandler(&stubHandler)
-	eventsIn.AddFunc(node("test"))
-	callCount := 0 // set upper bound on how long test will run
-	for processor.queue.Len() > 0 && callCount < 1_000 {
-		processor.TestProcess()
-		callCount++
+	for _, pending := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pending=%t", pending), func(t *testing.T) {
+			processor := NewEventProcessor("tester", client)
+			defer processor.Stop()
+			processor.queue.ShutDown()
+			processor.queue = workqueue.NewNamedRateLimitingQueue(workqueue.NewItemFastSlowRateLimiter(0, time.Microsecond, 10), "testing")
+			var output bytes.Buffer
+			processor.logger = slog.New(slog.NewTextHandler(&output, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			stubHandler := stubErrResourceChangeHandler{failUntil: 6}
+			level := "ERROR"
+			if pending {
+				stubHandler.err = fmt.Errorf("Pod cache: %w", ErrObservationPending)
+				level = "DEBUG"
+			}
+			eventsIn := processor.newEventHandler(&stubHandler)
+			eventsIn.AddFunc(node("test"))
+			callCount := 0 // set upper bound on how long test will run
+			for processor.queue.Len() > 0 && callCount < 1_000 {
+				processor.TestProcess()
+				callCount++
+			}
+			assert.Equal(t, stubHandler.CallCount, 6, "Should Requeue 5 times + 1 for the initial event")
+			assert.Equal(t, strings.Count(output.String(), "level="), 6)
+			assert.Equal(t, strings.Count(output.String(), "level="+level), 6)
+		})
 	}
-	assert.Equal(t, stubHandler.CallCount, 6, "Should Requeue 5 times + 1 for the initial event")
 }
 
 func TestScopeQueueCoalescing(t *testing.T) {

@@ -143,7 +143,9 @@ final diagnostic summary answering for developers **When did a specific scope
 handler run? How many actions did it run? How many failed? Did it no-op?**.
 
 * **Log Level:** INFO for successful writes, ERROR for failed attempts, DEBUG
-  for diagnostic summaries. A "settled" pass logs nothing at INFO or above.
+  for diagnostic summaries and select status write operations that do not change
+  effective resource status or conditions (e.g. suppressing site network changes.)
+  A "settled" pass logs nothing at INFO or above.
 * **Fields:**
 
 Fields that are always present on scope handler logs.
@@ -165,7 +167,7 @@ Fields set on action logs.
     * `reason` optional domain action reason e.g. "hosts-changed"
     * `duration` action execution time
     * `error` diagnostic on failure.
-    * `conditions` confirmed written status conditions when action=status.
+    * `conditions` confirmed written status conditions at DEBUG when action=status.
 
 Fields on summaries
 
@@ -185,7 +187,6 @@ INFO msg="Created Secret east/api-tls for Certificate east/api-tls"
 INFO msg="Updated Certificate east/api-tls status: Ready=True (Ready)"
     component=kube.certificates.manager scope=Certificate key=east/api-tls
     kind=Certificate namespace=east name=api-tls action=status outcome=succeeded duration=3ms
-    conditions="[map[message:OK observed_generation:1 reason:Ready status:True type:Ready]]"
 DEBUG msg="Reconciled certificate scope"
     component=kube.certificates.manager scope=Certificate key=east/api-tls phase=execute
     actions=2 failed_actions=0 unchanged_actions=0 outcome=succeeded

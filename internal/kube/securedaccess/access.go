@@ -1,9 +1,7 @@
 package securedaccess
 
 import (
-	"context"
 	"log/slog"
-	"maps"
 	"reflect"
 	"sort"
 
@@ -12,7 +10,6 @@ import (
 	"github.com/skupperproject/skupper/internal/kube/site/labels"
 	skupperv2alpha1 "github.com/skupperproject/skupper/pkg/apis/skupper/v2alpha1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
@@ -20,8 +17,6 @@ import (
 type ControllerContext interface {
 	IsControlled(namespace string) bool
 	SnapshotMetadata(namespace string) *labels.LabelsAndAnnotations
-	SetLabels(namespace, name, kind string, labels map[string]string) bool
-	SetAnnotations(namespace, name, kind string, annotations map[string]string) bool
 	Namespace() string
 }
 
@@ -58,50 +53,6 @@ func (m *SecuredAccessManager) actualAccessType(sa *skupperv2alpha1.SecuredAcces
 }
 func (m *SecuredAccessManager) isControlled(namespace string) bool {
 	return m.context == nil || m.context.IsControlled(namespace)
-}
-
-// Ensure deprecated - makes unconditional api requests
-func (m *SecuredAccessManager) Ensure(namespace, name string, spec skupperv2alpha1.SecuredAccessSpec, annotations map[string]string, refs []metav1.OwnerReference) error {
-	client := m.clients.GetSkupperClient().SkupperV2alpha1().SecuredAccesses(namespace)
-	current, err := client.Get(context.Background(), name, metav1.GetOptions{})
-	create := apierrors.IsNotFound(err)
-	if err != nil && !create {
-		return err
-	}
-	if create {
-		current = &skupperv2alpha1.SecuredAccess{TypeMeta: metav1.TypeMeta{APIVersion: "skupper.io/v2alpha1", Kind: "SecuredAccess"}, ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name}}
-	}
-	desired := current.DeepCopy()
-	desired.Spec = spec
-	desired.OwnerReferences = append([]metav1.OwnerReference(nil), refs...)
-	if desired.Labels == nil {
-		desired.Labels = map[string]string{}
-	}
-	if desired.Annotations == nil {
-		desired.Annotations = map[string]string{}
-	}
-	for k, v := range annotations {
-		desired.Annotations[k] = v
-	}
-	if m.context != nil {
-		m.context.SetLabels(namespace, name, "SecuredAccess", desired.Labels)
-		m.context.SetAnnotations(namespace, name, "SecuredAccess", desired.Annotations)
-	}
-	if create {
-		_, err = client.Create(context.Background(), desired, metav1.CreateOptions{})
-	} else if !reflect.DeepEqual(current.Spec, desired.Spec) || !reflect.DeepEqual(current.OwnerReferences, desired.OwnerReferences) || !maps.Equal(current.Labels, desired.Labels) || !maps.Equal(current.Annotations, desired.Annotations) {
-		_, err = client.Update(context.Background(), desired, metav1.UpdateOptions{})
-	}
-	return err
-}
-
-// Delete deprecated
-func (m *SecuredAccessManager) Delete(namespace, name string) error {
-	err := m.clients.GetSkupperClient().SkupperV2alpha1().SecuredAccesses(namespace).Delete(context.Background(), name, metav1.DeleteOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	return err
 }
 
 func ownerReferences(sa *skupperv2alpha1.SecuredAccess) []metav1.OwnerReference {
