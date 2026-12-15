@@ -22,7 +22,7 @@ import (
 	skupperv2alpha1 "github.com/skupperproject/skupper/pkg/apis/skupper/v2alpha1"
 )
 
-const maxErrorBodyBytes = 4096
+const maxErrorBodyBytes = 128
 
 // Static allowlist of grant server error bodies safe to reflect in AccessToken.status.message.
 var allowedGrantErrorMessages = map[string]string{

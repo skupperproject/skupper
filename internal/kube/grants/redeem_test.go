@@ -124,6 +124,22 @@ func Test_postTokenRequest(t *testing.T) {
 	}
 }
 
+func Test_allowedGrantErrorMessagesFitLimit(t *testing.T) {
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer slog.SetDefault(origLogger)
+
+	token := tf.token("my-token", "x", "https://foo/xyz", "mycode", "")
+	site := tf.site("my-site", "x")
+	for key, msg := range allowedGrantErrorMessages {
+		// http.Error appends a trailing newline to each response body.
+		assert.Assert(t, len(key)+1 <= maxErrorBodyBytes, "allowlisted error %q (%d bytes + newline) exceeds maxErrorBodyBytes (%d)", key, len(key), maxErrorBodyBytes)
+		assert.Equal(t, key, msg)
+		_, err := postTokenRequest(token, site, tripper(http.StatusInternalServerError, msg+"\n", ""))
+		assert.Error(t, err, fmt.Sprintf("Controller got failed response: 500 (Internal Server Error) %s", msg))
+	}
+}
+
 type TestTripper struct {
 	code int
 	body string
