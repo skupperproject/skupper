@@ -50,7 +50,7 @@ func NewTokenGenerator(site *skupperv2alpha1.Site, clients internalclient.Client
 			slog.String("namespace", site.Namespace),
 			slog.String("name", site.Name),
 			slog.Any("error", err))
-		return nil, errors.New("Could not get issuer for requested certificate")
+		return nil, errors.New(grantErrCouldNotGetIssuer)
 	}
 	if err := generator.setValidHostsFromSite(site); err != nil {
 		generator.logger.Error("Could not resolve any target endpoints for site", slog.String("namespace", site.Namespace), slog.String("name", site.Name))
@@ -70,14 +70,14 @@ func (g *TokenGenerator) loadCA(name string) error {
 
 func (g *TokenGenerator) setValidHostsFromSite(site *skupperv2alpha1.Site) error {
 	if site.Spec.Edge {
-		return errors.New("Edge sites cannot accept incoming links from remote sites")
+		return errors.New(grantErrEdgeSiteCannotAcceptLinks)
 	}
 	var hosts []string
 	for _, endpoint := range site.Status.Endpoints {
 		hosts = append(hosts, endpoint.Host)
 	}
 	if len(hosts) == 0 {
-		return errors.New("No valid endpoints found for site")
+		return errors.New(grantErrNoValidEndpoints)
 	}
 	byGroup := map[string][]skupperv2alpha1.Endpoint{}
 	//TODO: should only include groups that are valid for the defined issuer

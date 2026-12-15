@@ -22,6 +22,22 @@ import (
 	skupperv2alpha1 "github.com/skupperproject/skupper/pkg/apis/skupper/v2alpha1"
 )
 
+const maxErrorBodyBytes = 4096
+
+// Static allowlist of grant server error bodies safe to reflect in AccessToken.status.message.
+var allowedGrantErrorMessages = map[string]string{
+	grantErrNoSuchClaim:               grantErrNoSuchClaim,
+	grantErrNoSuchAccessGranted:       grantErrNoSuchAccessGranted,
+	grantErrRedemptionRefused:         grantErrRedemptionRefused,
+	grantErrCorruptedClaim:            grantErrCorruptedClaim,
+	grantErrInternalError:             grantErrInternalError,
+	grantErrOnlyPostSupported:         grantErrOnlyPostSupported,
+	grantErrRequestBodyNotValid:       grantErrRequestBodyNotValid,
+	grantErrCouldNotGetIssuer:         grantErrCouldNotGetIssuer,
+	grantErrEdgeSiteCannotAcceptLinks: grantErrEdgeSiteCannotAcceptLinks,
+	grantErrNoValidEndpoints:          grantErrNoValidEndpoints,
+}
+
 func RedeemAccessToken(token *skupperv2alpha1.AccessToken, site *skupperv2alpha1.Site, clients internalclient.Clients) error {
 	if token.Spec.Ca == "" {
 		err := fmt.Errorf("token does not have a CA")
@@ -76,8 +92,19 @@ func postTokenRequest(token *skupperv2alpha1.AccessToken, site *skupperv2alpha1.
 		return nil, fmt.Errorf("Controller got error: %s", err)
 	}
 	if response.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(response.Body)
-		return nil, fmt.Errorf("Controller got failed response: %d (%s) %s", response.StatusCode, http.StatusText(response.StatusCode), strings.TrimSpace(string(body)))
+		defer response.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(response.Body, maxErrorBodyBytes))
+		trimmedBody := strings.TrimSpace(string(body))
+		slog.Error("Controller got failed response for AccessToken",
+			slog.String("namespace", token.Namespace),
+			slog.String("name", token.Name),
+			slog.String("URL", token.Spec.Url),
+			slog.Int("statusCode", response.StatusCode),
+			slog.String("body", trimmedBody))
+		if allowedMsg, ok := allowedGrantErrorMessages[trimmedBody]; ok {
+			return nil, fmt.Errorf("Controller got failed response: %d (%s) %s", response.StatusCode, http.StatusText(response.StatusCode), allowedMsg)
+		}
+		return nil, fmt.Errorf("Controller got failed response: %d (%s)", response.StatusCode, http.StatusText(response.StatusCode))
 	}
 	return response.Body, nil
 }

@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"io/ioutil"
+	"log/slog"
 	"net/http"
+	"strings"
 	"testing"
 
 	"gotest.tools/v3/assert"
@@ -22,13 +24,16 @@ import (
 
 func Test_postTokenRequest(t *testing.T) {
 	var tests = []struct {
-		name          string
-		token         *v2alpha1.AccessToken
-		site          *v2alpha1.Site
-		code          int
-		body          string
-		err           string
-		expectedError string
+		name              string
+		token             *v2alpha1.AccessToken
+		site              *v2alpha1.Site
+		code              int
+		body              string
+		err               string
+		expectedError     string
+		exactError        string
+		unexpectedInError string
+		expectLoggedBody  bool
 	}{
 		{
 			name:  "simple",
@@ -38,12 +43,42 @@ func Test_postTokenRequest(t *testing.T) {
 			body:  "OK",
 		},
 		{
-			name:          "not found",
-			token:         tf.token("my-token", "x", "https://foo/xyz", "mycode", ""),
-			site:          tf.site("my-site", "x"),
-			code:          404,
-			body:          "no such grant",
-			expectedError: "404 (Not Found) no such grant",
+			name:              "not found unallowlisted",
+			token:             tf.token("my-token", "x", "https://foo/xyz", "mycode", ""),
+			site:              tf.site("my-site", "x"),
+			code:              404,
+			body:              "no such grant",
+			exactError:        "Controller got failed response: 404 (Not Found)",
+			unexpectedInError: "no such grant",
+			expectLoggedBody:  true,
+		},
+		{
+			name:             "not found allowlisted",
+			token:            tf.token("my-token", "x", "https://foo/xyz", "mycode", ""),
+			site:             tf.site("my-site", "x"),
+			code:             404,
+			body:             "No such claim\n",
+			exactError:       "Controller got failed response: 404 (Not Found) No such claim",
+			expectLoggedBody: true,
+		},
+		{
+			name:             "forbidden allowlisted",
+			token:            tf.token("my-token", "x", "https://foo/xyz", "mycode", ""),
+			site:             tf.site("my-site", "x"),
+			code:             403,
+			body:             "Redemption of access token refused",
+			exactError:       "Controller got failed response: 403 (Forbidden) Redemption of access token refused",
+			expectLoggedBody: true,
+		},
+		{
+			name:              "arbitrary error body hidden",
+			token:             tf.token("my-token", "x", "https://foo/xyz", "mycode", ""),
+			site:              tf.site("my-site", "x"),
+			code:              502,
+			body:              "<html><body>sensitive proxy error</body></html>",
+			exactError:        "Controller got failed response: 502 (Bad Gateway)",
+			unexpectedInError: "sensitive proxy error",
+			expectLoggedBody:  true,
 		},
 		{
 			name:          "bad url",
@@ -61,14 +96,29 @@ func Test_postTokenRequest(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			origLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+			defer slog.SetDefault(origLogger)
+
 			reader, err := postTokenRequest(tt.token, tt.site, tripper(tt.code, tt.body, tt.err))
-			if tt.expectedError != "" {
+			if tt.exactError != "" {
+				assert.Error(t, err, tt.exactError)
+			} else if tt.expectedError != "" {
 				assert.ErrorContains(t, err, tt.expectedError)
 			} else if err != nil {
 				t.Error(err)
 			} else {
 				body, _ := io.ReadAll(reader)
 				assert.Equal(t, string(body), tt.body)
+			}
+			if tt.unexpectedInError != "" {
+				assert.Assert(t, !strings.Contains(err.Error(), tt.unexpectedInError))
+			}
+			if tt.expectLoggedBody {
+				logged := logBuf.String()
+				assert.Assert(t, strings.Contains(logged, fmt.Sprintf("statusCode=%d", tt.code)))
+				assert.Assert(t, strings.Contains(logged, strings.TrimSpace(tt.body)))
 			}
 		})
 	}
@@ -289,6 +339,7 @@ func Test_RedeemAccessToken(t *testing.T) {
 		tokenName      string
 		grantUID       string
 		defaultIssuer  string
+		generatorErr   error
 		endpoints      []v2alpha1.Endpoint
 		expectedError  string
 		expectedStatus string
@@ -417,6 +468,13 @@ func Test_RedeemAccessToken(t *testing.T) {
 			defaultIssuer:  "i-dont-exist",
 			expectedStatus: "Controller got failed response: 500 (Internal Server Error) Could not get issuer for requested certificate",
 		},
+		{
+			name:           "unallowlisted server error",
+			scheme:         "https",
+			tokenName:      "my-token",
+			generatorErr:   errors.New("unexpected internal secret error"),
+			expectedStatus: "Controller got failed response: 500 (Internal Server Error)",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -440,7 +498,13 @@ func Test_RedeemAccessToken(t *testing.T) {
 				t.Error(err)
 			}
 
-			grants := newGrants(client, generator(site, client), tt.scheme, "")
+			grantGen := generator(site, client)
+			if tt.generatorErr != nil {
+				grantGen = func(namespace string, name string, subject string, writer io.Writer) error {
+					return tt.generatorErr
+				}
+			}
+			grants := newGrants(client, grantGen, tt.scheme, "")
 			server := newServer(":0", tt.scheme == "https", grants)
 			server.listen()
 			grants.setUrl(fmt.Sprintf("localhost:%d", server.port()))
@@ -492,6 +556,9 @@ func Test_RedeemAccessToken(t *testing.T) {
 					t.Error(err)
 				} else {
 					assert.Equal(t, token.Status.Message, tt.expectedStatus)
+					redeemedCond := meta.FindStatusCondition(token.Status.Conditions, v2alpha1.CONDITION_TYPE_REDEEMED)
+					assert.Assert(t, redeemedCond != nil)
+					assert.Equal(t, redeemedCond.Message, tt.expectedStatus)
 					if tt.expectRedeemed {
 						assert.Assert(t, meta.IsStatusConditionTrue(token.Status.Conditions, v2alpha1.CONDITION_TYPE_REDEEMED))
 						// verify we have link(s) and secret as expected
