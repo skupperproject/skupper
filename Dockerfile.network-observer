@@ -9,6 +9,7 @@ ARG IMAGE_TAG=undefined
 RUN apt-get update && apt-get install -y jq wget && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /go/src/app
+ENV GOTOOLCHAIN=auto
 
 COPY go.mod .
 COPY go.sum .

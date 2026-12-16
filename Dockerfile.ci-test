@@ -7,6 +7,7 @@ ARG TARGETARCH
 RUN apt update && apt install -y jq
 
 WORKDIR /go/src/app
+ENV GOTOOLCHAIN=auto
 
 COPY go.mod .
 COPY go.sum .
