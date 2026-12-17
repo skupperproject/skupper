@@ -18,6 +18,19 @@ import (
 	skupperv2alpha1 "github.com/skupperproject/skupper/pkg/apis/skupper/v2alpha1"
 )
 
+const (
+	grantErrNoSuchClaim               = "No such claim"
+	grantErrNoSuchAccessGranted       = "No such access granted"
+	grantErrRedemptionRefused         = "Redemption of access token refused"
+	grantErrCorruptedClaim            = "Corrupted claim"
+	grantErrInternalError             = "Internal error"
+	grantErrOnlyPostSupported         = "Only POST is supported"
+	grantErrRequestBodyNotValid       = "Request body not valid"
+	grantErrCouldNotGetIssuer         = "Could not get issuer for requested certificate"
+	grantErrEdgeSiteCannotAcceptLinks = "Edge sites cannot accept incoming links from remote sites"
+	grantErrNoValidEndpoints          = "No valid endpoints found for site"
+)
+
 type GrantResponse func(namespace string, name string, subject string, writer io.Writer) error
 
 type Grants struct {
@@ -278,7 +291,7 @@ func (g *Grants) checkAndUpdateAccessToken(key string, data []byte) (*skupperv2a
 	g.logger.Info("Checking access token", slog.String("key", key))
 	grant := g.get(key)
 	if grant == nil {
-		return nil, httpError("No such claim", http.StatusNotFound)
+		return nil, httpError(grantErrNoSuchClaim, http.StatusNotFound)
 	}
 
 	expiration, err := time.Parse(time.RFC3339, grant.Status.ExpirationTime)
@@ -287,18 +300,18 @@ func (g *Grants) checkAndUpdateAccessToken(key string, data []byte) (*skupperv2a
 			slog.String("namespace", grant.Namespace),
 			slog.String("name", grant.Name),
 			slog.Any("error", err))
-		return nil, httpError("Corrupted claim", http.StatusInternalServerError)
+		return nil, httpError(grantErrCorruptedClaim, http.StatusInternalServerError)
 	}
 	if expiration.Before(time.Now()) {
 		g.logger.Info("AccessGrant expired", slog.String("namespace", grant.Namespace), slog.String("name", grant.Name))
-		return nil, httpError("No such claim", http.StatusNotFound)
+		return nil, httpError(grantErrNoSuchClaim, http.StatusNotFound)
 	}
 	if grant.Spec.RedemptionsAllowed <= grant.Status.Redemptions {
 		g.logger.Info("AccessGrant already redeemed", slog.String("namespace", grant.Namespace), slog.String("name", grant.Name))
-		return nil, httpError("No such access granted", http.StatusNotFound)
+		return nil, httpError(grantErrNoSuchAccessGranted, http.StatusNotFound)
 	}
 	if grant.Status.Code != string(data) {
-		return nil, httpError("Redemption of access token refused", http.StatusForbidden)
+		return nil, httpError(grantErrRedemptionRefused, http.StatusForbidden)
 	}
 	grant.Status.Redemptions += 1
 	err = g.updateGrantStatus(grant)
@@ -307,7 +320,7 @@ func (g *Grants) checkAndUpdateAccessToken(key string, data []byte) (*skupperv2a
 			slog.String("namespace", grant.Namespace),
 			slog.String("name", grant.Name),
 			slog.Any("error", err))
-		return nil, httpError("Internal error", http.StatusServiceUnavailable)
+		return nil, httpError(grantErrInternalError, http.StatusServiceUnavailable)
 	}
 	return grant, nil
 }
@@ -315,7 +328,7 @@ func (g *Grants) checkAndUpdateAccessToken(key string, data []byte) (*skupperv2a
 func (g *Grants) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		g.logger.Error("Bad method for path", slog.String("method", r.Method), slog.String("path", r.URL.Path))
-		http.Error(w, "Only POST is supported", http.StatusMethodNotAllowed)
+		http.Error(w, grantErrOnlyPostSupported, http.StatusMethodNotAllowed)
 		return
 	}
 	var key string
@@ -327,7 +340,7 @@ func (g *Grants) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		g.logger.Error("Error reading body for path", slog.String("path", r.URL.Path), slog.Any("error", err))
-		http.Error(w, "Request body not valid", http.StatusBadRequest)
+		http.Error(w, grantErrRequestBodyNotValid, http.StatusBadRequest)
 		return
 	}
 
