@@ -405,12 +405,10 @@ func TestIdenticalListenerFailover(t *testing.T) {
 	assert.Assert(t, !strings.Contains(cfg, "listener/"+owner))
 }
 
-// TestListenerUpdateAllUpdatableProperties updates every property 
-// that can be updated and checked without having an actual running 
-// router or pod.
-// It verifies that everything gets updated properly, that the correct
-// Service got produced and tha the old Service got removed.
-func TestListenerUpdateAllUpdatableProperties(t *testing.T) {
+// TestListenerUpdateHostPortAndRoutingKey updates a Listener's host,
+// port, and routing key in a single operation and verifies the resulting
+// Listener status, Service replacement, and router configuration.
+func TestListenerUpdateHostPortAndRoutingKey(t *testing.T) {
 	tc := setup(t)
 	namespace := "listener-update-all-properties"
 	tc.createNamespace(namespace)
@@ -434,7 +432,7 @@ func TestListenerUpdateAllUpdatableProperties(t *testing.T) {
 	const endpointName = "listener/" + listenerName
 
         // The expected state that we will verify also has the 
-        // name of the old Service, so we can make sure that it'
+        // name of the old Service, so we can make sure that it
         // is gone.
 	type expectedState struct {
 		host        string
@@ -545,7 +543,7 @@ func TestListenerUpdateAllUpdatableProperties(t *testing.T) {
 						originalUID, actual.UID)
 				}
 
-                                // Make sure that we are seeing the generationn
+                                // Make sure that we are seeing the generation
                                 // number that we expect.
 				if actual.Generation != generation {
 					return notReady(
@@ -553,8 +551,8 @@ func TestListenerUpdateAllUpdatableProperties(t *testing.T) {
 						actual.Generation, generation)
 				}
 
-                                // Make sure that all three updatable properties
-                                // have changed to what we want in the Spec.
+                                // Check that the three Listener properties have 
+                                // the expected values.
 				if actual.Spec.Host != want.host ||
 					actual.Spec.Port != want.port ||
 					actual.Spec.RoutingKey != want.routingKey {
@@ -662,7 +660,7 @@ func TestListenerUpdateAllUpdatableProperties(t *testing.T) {
 						want.port)
 				}
 
-                                // The Listsner's name is also the name of the 
+                                // The Listener's name is also the name of the 
                                 // Service's port.
 				if servicePort.Name != listenerName {
 					return notReady(
@@ -733,7 +731,7 @@ func TestListenerUpdateAllUpdatableProperties(t *testing.T) {
 				}
 
                                 // We don't have a running Router, but we can at 
-                                // least check thatthe routing key got into the
+                                // least check that the routing key got into the
                                 // Router config properly.
 				if endpoint.Address != want.routingKey {
 					return notReady(
@@ -763,7 +761,7 @@ func TestListenerUpdateAllUpdatableProperties(t *testing.T) {
 				}
 
                                 // Service target port should be the same as the 
-                                // one the routre would be listening on.
+                                // one the router would be listening on.
 				if servicePort.TargetPort.IntVal != int32(routerPort) {
 					return notReady(
 						"Service TargetPort is %d but router port is %d",
@@ -812,11 +810,11 @@ func TestListenerUpdateAllUpdatableProperties(t *testing.T) {
 		originalState,
 		originalGeneration)
 
-        // Update all updateable properties at once.
+        // Update all three properties at once.
 	var updated *skupperv2alpha1.Listener
 
         // Just in case we have an obsolete resource version 
-        // and K8S rejest us because of that, try again.
+        // and K8S rejects us because of that, try again.
 	err = retry.RetryOnConflict(
 		retry.DefaultRetry,
 		func() error {
@@ -856,8 +854,7 @@ func TestListenerUpdateAllUpdatableProperties(t *testing.T) {
 			// Modify all three properties in the local
 			// Go representation of the Listener.
 
-                        // Change all the updateable props we are 
-                        // testing, and then ask K8S to make it so.
+                        // Do all three changes in a single update.
 			current.Spec.Host = updatedHost
 			current.Spec.Port = updatedPort
 			current.Spec.RoutingKey = updatedKey
@@ -875,7 +872,7 @@ func TestListenerUpdateAllUpdatableProperties(t *testing.T) {
 	assert.NilError(t, err)
 
         // If everything worked, we will have the same ID,
-        // but a new generaton number.
+        // but a new generation number.
 	assert.Equal(t, updated.UID, originalUID)
 	assert.Assert(t, updated.Generation > originalGeneration)
 
