@@ -730,6 +730,15 @@ func TestListenerUpdateHostPortAndRoutingKey(t *testing.T) {
 						endpointName)
 				}
 
+				// The Kubernetes controller deliberately leaves the
+				// router's bind host empty.
+				if endpoint.Host != "" {
+					return notReady(
+						"Router TCP Listener %q has host %q, expected an empty host",
+						endpointName,
+						endpoint.Host)
+				}
+
 				// We don't have a running Router, but we can at
 				// least check that the routing key got into the
 				// Router config properly.
