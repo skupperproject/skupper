@@ -442,6 +442,19 @@ func TestUnmarshalErrorInvalidLogValue(t *testing.T) {
 	}
 }
 
+func TestUnmarshalRouterConfigIntegerFields(t *testing.T) {
+	config, err := UnmarshalRouterConfig(`[["sslProfile",{"name":"local","ordinal":9007199254740993,"oldestValidOrdinal":18446744073709551615}]]`)
+	assert.NilError(t, err)
+	assert.Equal(t, config.SslProfiles["local"].Ordinal, uint64(9007199254740993))
+	assert.Equal(t, config.SslProfiles["local"].OldestValidOrdinal, ^uint64(0))
+	for _, number := range []string{"5672.0", "5e3", "1.5", "2147483648"} {
+		t.Run(number, func(t *testing.T) {
+			_, err := UnmarshalRouterConfig(`[["listener",{"name":"one","port":` + number + `}]]`)
+			assert.Assert(t, err != nil, "integer ports must reject decimals, exponents and overflow")
+		})
+	}
+}
+
 func checkLevel(t *testing.T, config *RouterConfig, mod string, level string) {
 	t.Helper()
 	entry, ok := config.LogConfig[mod]

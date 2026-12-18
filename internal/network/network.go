@@ -3,6 +3,7 @@ package network
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/skupperproject/skupper/pkg/apis/skupper/v2alpha1"
@@ -240,11 +241,34 @@ func ExtractSiteRecords(status NetworkStatusInfo) []v2alpha1.SiteRecord {
 				}
 			}
 		}
+		// These lists describe membership, not priority. Canonicalize both map
+		// iteration and observer ordering so equivalent observations do not
+		// rewrite Site status. Preserve duplicate records (e.g. HA routers).
 		for _, service := range services {
+			slices.Sort(service.Connectors)
+			slices.Sort(service.Listeners)
 			record.Services = append(record.Services, *service)
 		}
+		slices.SortFunc(record.Services, func(a, b v2alpha1.ServiceRecord) int {
+			return strings.Compare(a.RoutingKey, b.RoutingKey)
+		})
+		slices.SortFunc(record.Links, func(a, b v2alpha1.LinkRecord) int {
+			if order := slices.Compare([]string{a.Name, a.RemoteSiteId, a.RemoteSiteName}, []string{b.Name, b.RemoteSiteId, b.RemoteSiteName}); order != 0 {
+				return order
+			}
+			if a.Operational == b.Operational {
+				return 0
+			}
+			if a.Operational {
+				return 1
+			}
+			return -1
+		})
 		records = append(records, record)
 	}
+	slices.SortFunc(records, func(a, b v2alpha1.SiteRecord) int {
+		return strings.Compare(a.Id, b.Id)
+	})
 	return records
 }
 

@@ -2,8 +2,10 @@ package network
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 
+	"github.com/skupperproject/skupper/pkg/apis/skupper/v2alpha1"
 	"gotest.tools/v3/assert"
 )
 
@@ -14,6 +16,47 @@ func createTestSkupperStatus() *SkupperStatus {
 
 	return &SkupperStatus{NetworkStatus: &networkStatus}
 
+}
+
+func TestExtractSiteRecordsStableOrder(t *testing.T) {
+	status := NetworkStatusInfo{SiteStatus: []SiteStatusInfo{
+		{Site: SiteInfo{Identity: "z", Name: "west", Namespace: "west-ns", Platform: "kubernetes", Version: "2.3.0"}, RouterStatus: []RouterStatusInfo{
+			{Links: []LinkInfo{{Name: "upstream", Peer: "east-ap", Status: "up"}},
+				Connectors: []ConnectorInfo{{Address: "zebra", DestHost: "z-host"}, {Address: "apple", DestHost: "backend"}},
+				Listeners:  []ListenerInfo{{Address: "zebra", Name: "z-listener"}}},
+			{Links: []LinkInfo{{Name: "upstream", Peer: "east-ap", Status: "down"}},
+				Connectors: []ConnectorInfo{{Address: "zebra", DestHost: "a-host"}, {Address: "apple", DestHost: "backend"}},
+				Listeners:  []ListenerInfo{{Address: "zebra", Name: "a-listener"}, {Address: "zebra", Name: "z-listener"}}},
+		}},
+		{Site: SiteInfo{Identity: "a", Name: "east"}, RouterStatus: []RouterStatusInfo{{AccessPoints: []RouterAccessInfo{{Identity: "east-ap"}}}}},
+	}}
+	want := []v2alpha1.SiteRecord{
+		{Id: "a", Name: "east"},
+		{Id: "z", Name: "west", Namespace: "west-ns", Platform: "kubernetes", Version: "2.3.0",
+			Links: []v2alpha1.LinkRecord{
+				{Name: "upstream", RemoteSiteId: "a", RemoteSiteName: "east", Operational: false},
+				{Name: "upstream", RemoteSiteId: "a", RemoteSiteName: "east", Operational: true},
+			},
+			Services: []v2alpha1.ServiceRecord{
+				{RoutingKey: "apple", Connectors: []string{"backend", "backend"}},
+				{RoutingKey: "zebra", Connectors: []string{"a-host", "z-host"}, Listeners: []string{"a-listener", "z-listener", "z-listener"}},
+			}},
+	}
+	// Observer list order and Go map iteration must not change published status.
+	// Keep duplicate HA records: ordering normalization must not deduplicate.
+	for range 32 {
+		assert.DeepEqual(t, ExtractSiteRecords(status), want)
+		slices.Reverse(status.SiteStatus)
+		for i := range status.SiteStatus {
+			slices.Reverse(status.SiteStatus[i].RouterStatus)
+			for j := range status.SiteStatus[i].RouterStatus {
+				router := &status.SiteStatus[i].RouterStatus[j]
+				slices.Reverse(router.Links)
+				slices.Reverse(router.Connectors)
+				slices.Reverse(router.Listeners)
+			}
+		}
+	}
 }
 
 func TestGetServiceSitesMap(t *testing.T) {

@@ -100,6 +100,30 @@ func TestGetRouterConfigDataCorruptCompressed(t *testing.T) {
 	}
 }
 
+func TestConfigMapWriterNormalizesRepresentation(t *testing.T) {
+	routerConfig := testRouterConfig()
+	cm := &corev1.ConfigMap{}
+	if err := (ConfigMapWriter{CompressionThreshold: 1}).WriteConfigMap(&routerConfig, cm); err != nil {
+		t.Fatal(err)
+	}
+	writer := ConfigMapWriter{}
+	if matches, err := writer.MatchesConfigMap(&routerConfig, cm); err != nil || matches {
+		t.Fatalf("compressed representation must require normalization: %t %v", matches, err)
+	}
+	if err := writer.WriteConfigMap(&routerConfig, cm); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cm.Data[types.TransportConfigFile]; !ok {
+		t.Error("expected plain config when compression is disabled")
+	}
+	if _, ok := cm.BinaryData[types.TransportConfigFileCompressed]; ok {
+		t.Error("expected compressed config to be removed")
+	}
+	if matches, err := writer.MatchesConfigMap(&routerConfig, cm); err != nil || !matches {
+		t.Fatalf("normalized representation must match: %t %v", matches, err)
+	}
+}
+
 func TestUpdateRouterConfigNormalizesRepresentation(t *testing.T) {
 	ctx := context.Background()
 	routerConfig := testRouterConfig()
