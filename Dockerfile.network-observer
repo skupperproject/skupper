@@ -1,4 +1,4 @@
-ARG GO_IMAGE_BASE_TAG=1.26
+ARG GO_IMAGE_BASE_TAG=1.27
 ARG CONSOLE_VERSION=development
 FROM --platform=$BUILDPLATFORM golang:${GO_IMAGE_BASE_TAG} AS builder
 
@@ -9,6 +9,7 @@ ARG IMAGE_TAG=undefined
 RUN apt-get update && apt-get install -y jq wget && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /go/src/app
+ENV GOTOOLCHAIN=auto
 
 COPY go.mod .
 COPY go.sum .
