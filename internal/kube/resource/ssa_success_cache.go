@@ -11,7 +11,7 @@ import (
 	"k8s.io/utils/lru"
 )
 
-// SSASuccessCache remembers successful SSA requests.
+// SSASuccessCache remembers the latest successful SSA request per resource and manager.
 type SSASuccessCache struct {
 	entries *lru.Cache
 	manager string
@@ -21,29 +21,33 @@ func NewSSASuccessCache(capacity int, manager string) *SSASuccessCache {
 	return &SSASuccessCache{entries: lru.New(capacity), manager: manager}
 }
 
-type ssaRequestKey struct {
-	GVK                          schema.GroupVersionKind
-	Namespace, Name, Manager, RV string
-	UID                          types.UID
-	Intent                       [sha256.Size]byte
+type ssaResourceKey struct {
+	GVK                      schema.GroupVersionKind
+	Namespace, Name, Manager string
 }
 
-func ssaKey(observed, desired *unstructured.Unstructured, manager string) (ssaRequestKey, error) {
+type ssaReceipt struct {
+	UID    types.UID
+	RV     string
+	Intent [sha256.Size]byte
+}
+
+func ssaKey(observed, desired *unstructured.Unstructured, manager string) (ssaResourceKey, ssaReceipt, error) {
 	if desired == nil || manager == "" {
-		return ssaRequestKey{}, fmt.Errorf("desired and manager are required")
+		return ssaResourceKey{}, ssaReceipt{}, fmt.Errorf("desired and manager are required")
 	}
 	if observed.GroupVersionKind() != desired.GroupVersionKind() || observed.GetName() != desired.GetName() || observed.GetNamespace() != desired.GetNamespace() {
-		return ssaRequestKey{}, fmt.Errorf("observation identity does not match desired")
+		return ssaResourceKey{}, ssaReceipt{}, fmt.Errorf("observation identity does not match desired")
 	}
 	if observed.GetUID() == "" || observed.GetResourceVersion() == "" {
-		return ssaRequestKey{}, fmt.Errorf("observation needs UID and resourceVersion")
+		return ssaResourceKey{}, ssaReceipt{}, fmt.Errorf("observation needs UID and resourceVersion")
 	}
 	// encoding/json sorts map keys; list ordering is intentionally not normalized.
 	raw, err := json.Marshal(desired.Object)
 	if err != nil {
-		return ssaRequestKey{}, err
+		return ssaResourceKey{}, ssaReceipt{}, err
 	}
-	return ssaRequestKey{desired.GroupVersionKind(), desired.GetNamespace(), desired.GetName(), manager, observed.GetResourceVersion(), observed.GetUID(), sha256.Sum256(raw)}, nil
+	return ssaResourceKey{desired.GroupVersionKind(), desired.GetNamespace(), desired.GetName(), manager}, ssaReceipt{observed.GetUID(), observed.GetResourceVersion(), sha256.Sum256(raw)}, nil
 }
 
 // Applied reports whether desired was already applied and observed is still
@@ -55,12 +59,12 @@ func (c *SSASuccessCache) Applied(observed, desired *unstructured.Unstructured) 
 	if observed == nil {
 		return false, nil
 	}
-	k, err := ssaKey(observed, desired, c.manager)
+	k, receipt, err := ssaKey(observed, desired, c.manager)
 	if err != nil {
 		return false, err
 	}
-	_, hit := c.entries.Get(k)
-	return hit, nil
+	stored, hit := c.entries.Get(k)
+	return hit && stored.(ssaReceipt) == receipt, nil
 }
 
 // Remember records a successful, non-dry-run apply of desired that returned written.
@@ -68,10 +72,10 @@ func (c *SSASuccessCache) Remember(written, desired *unstructured.Unstructured) 
 	if written == nil {
 		return fmt.Errorf("successful response required")
 	}
-	k, err := ssaKey(written, desired, c.manager)
+	k, receipt, err := ssaKey(written, desired, c.manager)
 	if err != nil {
 		return err
 	}
-	c.entries.Add(k, struct{}{})
+	c.entries.Add(k, receipt)
 	return nil
 }

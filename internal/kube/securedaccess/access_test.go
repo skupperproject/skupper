@@ -74,7 +74,7 @@ type scopeHarness struct {
 }
 
 func testWatcher[T runtime.Object](kind string, stores map[string]cache.Store) *watchers.ResourceWatcher[T] {
-	informer := cache.NewSharedIndexInformer(&cache.ListWatch{}, nil, 0, cache.Indexers{})
+	informer := cache.NewSharedIndexInformer(&cache.ListWatch{}, nil, 0, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 	stores[kind] = informer.GetStore()
 	return watchers.NewResourceWatcher[T](nil, schema.GroupVersion{}, informer)
 }
