@@ -779,100 +779,99 @@ func UnmarshalRouterConfig(config string) (RouterConfig, error) {
 			ListenerAddresses: map[string]ListenerAddress{},
 		},
 	}
-	var obj interface{}
-	err := json.Unmarshal([]byte(config), &obj)
-	if err != nil {
+	// Keep entity payloads as JSON until their type is known.
+	var elements [][]json.RawMessage
+	if err := json.Unmarshal([]byte(config), &elements); err != nil {
 		return result, err
 	}
-	elements, ok := obj.([]interface{})
-	if !ok {
-		return result, fmt.Errorf("Invalid JSON for router configuration, expected array at top level got %#v", obj)
+	if elements == nil {
+		return result, fmt.Errorf("Invalid JSON for router configuration, expected array at top level")
 	}
-	for _, e := range elements {
-		element, ok := e.([]interface{})
-		if !ok || len(element) != 2 {
-			return result, fmt.Errorf("Invalid JSON for router configuration, expected array with type and value got %#v", e)
+	for _, element := range elements {
+		if len(element) != 2 {
+			return result, fmt.Errorf("Invalid JSON for router configuration, expected array with type and value")
 		}
-		entityType, ok := element[0].(string)
-		if !ok {
-			return result, fmt.Errorf("Invalid JSON for router configuration, expected entity type as string got %#v", element[0])
+		var entityType string
+		if err := json.Unmarshal(element[0], &entityType); err != nil || string(element[0]) == "null" {
+			return result, fmt.Errorf("Invalid JSON for router configuration, expected entity type as string")
 		}
+		var err error
 		switch entityType {
 		case "router":
 			metadata := RouterMetadata{}
-			err = convert(element[1], &metadata)
+			err = json.Unmarshal(element[1], &metadata)
 			if err != nil {
-				return result, fmt.Errorf("Invalid %s element got %#v", entityType, element[1])
+				return result, fmt.Errorf("Invalid %s element: %w", entityType, err)
 			}
 			result.Metadata = metadata
 		case "address":
 			address := Address{}
-			err = convert(element[1], &address)
+			err = json.Unmarshal(element[1], &address)
 			if err != nil {
-				return result, fmt.Errorf("Invalid %s element got %#v", entityType, element[1])
+				return result, fmt.Errorf("Invalid %s element: %w", entityType, err)
 			}
 			result.Addresses[address.Prefix] = address
 		case "connector":
 			connector := Connector{}
-			err = convert(element[1], &connector)
+			err = json.Unmarshal(element[1], &connector)
 			if err != nil {
-				return result, fmt.Errorf("Invalid %s element got %#v", entityType, element[1])
+				return result, fmt.Errorf("Invalid %s element: %w", entityType, err)
 			}
 			result.Connectors[connector.Name] = connector
 		case "listener":
 			listener := Listener{}
-			err = convert(element[1], &listener)
+			err = json.Unmarshal(element[1], &listener)
 			if err != nil {
-				return result, fmt.Errorf("Invalid %s element got %#v", entityType, element[1])
+				return result, fmt.Errorf("Invalid %s element: %w", entityType, err)
 			}
 			result.Listeners[listener.Name] = listener
 		case "sslProfile":
 			sslProfile := SslProfile{}
-			err = convert(element[1], &sslProfile)
+			err = json.Unmarshal(element[1], &sslProfile)
 			if err != nil {
-				return result, fmt.Errorf("Invalid %s element got %#v", entityType, element[1])
+				return result, fmt.Errorf("Invalid %s element: %w", entityType, err)
 			}
 			result.SslProfiles[sslProfile.Name] = sslProfile
 		case "proxyProfile":
 			proxyProfile := ProxyProfile{}
-			err = convert(element[1], &proxyProfile)
+			err = json.Unmarshal(element[1], &proxyProfile)
 			if err != nil {
-				return result, fmt.Errorf("Invalid %s element got %#v", entityType, element[1])
+				return result, fmt.Errorf("Invalid %s element: %w", entityType, err)
 			}
 			result.ProxyProfiles[proxyProfile.Name] = proxyProfile
 		case "log":
 			logConfig := LogConfig{}
-			err = convert(element[1], &logConfig)
+			err = json.Unmarshal(element[1], &logConfig)
 			if err != nil {
-				return result, fmt.Errorf("Invalid %s element got %#v", entityType, element[1])
+				return result, fmt.Errorf("Invalid %s element: %w", entityType, err)
 			}
 			result.LogConfig[logConfig.Module] = logConfig
 		case "site":
 			siteConfig := &SiteConfig{}
-			err = convert(element[1], siteConfig)
+			err = json.Unmarshal(element[1], siteConfig)
 			if err != nil {
-				return result, fmt.Errorf("Invalid %s element got %#v", entityType, element[1])
+				return result, fmt.Errorf("Invalid %s element: %w", entityType, err)
 			}
 			result.SiteConfig = siteConfig
 		case "tcpConnector":
 			connector := TcpEndpoint{}
-			err = convert(element[1], &connector)
+			err = json.Unmarshal(element[1], &connector)
 			if err != nil {
-				return result, fmt.Errorf("Invalid %s element got %#v", entityType, element[1])
+				return result, fmt.Errorf("Invalid %s element: %w", entityType, err)
 			}
 			result.Bridges.TcpConnectors[connector.Name] = connector
 		case "tcpListener":
 			listener := TcpEndpoint{}
-			err = convert(element[1], &listener)
+			err = json.Unmarshal(element[1], &listener)
 			if err != nil {
-				return result, fmt.Errorf("Invalid %s element got %#v", entityType, element[1])
+				return result, fmt.Errorf("Invalid %s element: %w", entityType, err)
 			}
 			result.Bridges.TcpListeners[listener.Name] = listener
 		case "listenerAddress":
 			la := ListenerAddress{}
-			err = convert(element[1], &la)
+			err = json.Unmarshal(element[1], &la)
 			if err != nil {
-				return result, fmt.Errorf("Invalid %s element got %#v", entityType, element[1])
+				return result, fmt.Errorf("Invalid %s element: %w", entityType, err)
 			}
 			result.Bridges.ListenerAddresses[la.Name] = la
 		default:
