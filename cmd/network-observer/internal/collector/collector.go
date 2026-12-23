@@ -391,10 +391,10 @@ func (c *Collector) discoveryHandler(ctx context.Context) func(eventsource.Info)
 		c.sources[source.ID] = sourceCtr
 
 		go func() {
-			ctx, cancel := context.WithTimeout(ctx, time.Second*5)
-			defer cancel()
-			if err := eventsource.FlushOnFirstMessage(ctx, client); err != nil {
-				if errors.Is(err, ctx.Err()) {
+			waitCtx, waitCancel := context.WithTimeout(ctx, time.Second*5)
+			defer waitCancel()
+			if err := eventsource.FlushOnFirstMessage(waitCtx, client); err != nil {
+				if errors.Is(err, waitCtx.Err()) {
 					sendCtx, sendCancel := context.WithTimeout(ctx, time.Second*5)
 					defer sendCancel()
 					c.logger.Info("timed out waiting for first message. sending flush anyways")
