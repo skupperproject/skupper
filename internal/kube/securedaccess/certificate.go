@@ -71,8 +71,12 @@ func (c *accessCertificateScope) snapshot(key string) (accessCertificateSnapshot
 		return s, err
 	}
 	s.certificate = observed.DeepCopy()
-	for _, sa := range w.Accesses.List() {
-		if sa.Namespace == ns && CertificateTarget(sa) == name {
+	accesses, err := w.Accesses.ListNamespace(ns)
+	if err != nil {
+		return s, err
+	}
+	for _, sa := range accesses {
+		if CertificateTarget(sa) == name {
 			s.accesses = append(s.accesses, sa.DeepCopy())
 		}
 	}
