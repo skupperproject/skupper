@@ -34,7 +34,6 @@ type ConnectionRecord struct {
 	// split from the main record store to keep high volume flow producers from
 	// affecting the rest of the event sources.
 	FlowStore store.Interface
-	metrics   transportMetrics
 }
 
 func (cr *ConnectionRecord) GetFlow() (vanflow.TransportBiflowRecord, bool) {
@@ -97,8 +96,7 @@ type RequestRecord struct {
 	DestGroup    NamedReference
 	Trace        string
 
-	stor    store.Interface
-	metrics appMetrics
+	stor store.Interface
 }
 
 func (cr *RequestRecord) GetFlow() (vanflow.AppBiflowRecord, bool) {

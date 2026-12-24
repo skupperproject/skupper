@@ -29,6 +29,7 @@ func New(logger *slog.Logger, factory session.ContainerFactory, reg prometheus.R
 	collector := &Collector{
 		logger:         logger,
 		flowRecordTTL:  flowRecordTTL,
+		flowMetricsTTL: time.Hour,
 		session:        sessionCtr,
 		discovery:      eventsource.NewDiscovery(sessionCtr, eventsource.DiscoveryOptions{}),
 		sources:        make(map[string]eventSource),
@@ -60,9 +61,10 @@ func New(logger *slog.Logger, factory session.ContainerFactory, reg prometheus.R
 }
 
 type Collector struct {
-	logger        *slog.Logger
-	flowRecordTTL time.Duration
-	flowLogging   func(vanflow.RecordMessage)
+	logger         *slog.Logger
+	flowRecordTTL  time.Duration
+	flowMetricsTTL time.Duration
+	flowLogging    func(vanflow.RecordMessage)
 
 	session   session.Container
 	discovery *eventsource.Discovery
@@ -92,6 +94,10 @@ type eventSource struct {
 
 func (c *Collector) GetGraph() Graph {
 	return c.graph
+}
+
+func (c *Collector) SetFlowMetricsTTL(d time.Duration) {
+	c.flowMetricsTTL = d
 }
 
 func (c *Collector) Run(ctx context.Context) error {
@@ -248,6 +254,17 @@ func (c *Collector) runRecordCleanup(ctx context.Context) func() error {
 		}()
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
+		var metricTicker *time.Ticker
+		var metricTickerC <-chan time.Time
+		if c.flowMetricsTTL > 0 {
+			interval := time.Minute
+			if c.flowMetricsTTL < interval {
+				interval = c.flowMetricsTTL
+			}
+			metricTicker = time.NewTicker(interval)
+			defer metricTicker.Stop()
+			metricTickerC = metricTicker.C
+		}
 		terminatedExemplar := store.Entry{
 			Record: vanflow.SiteRecord{BaseRecord: vanflow.NewBase("", time.Unix(1, 0), time.Unix(2, 0))},
 		}
@@ -262,6 +279,12 @@ func (c *Collector) runRecordCleanup(ctx context.Context) func() error {
 				}
 				if ct := len(terminated); ct > 0 {
 					c.logger.Info("purged terminated records",
+						slog.Int("count", ct),
+					)
+				}
+			case <-metricTickerC:
+				if ct := c.metrics.pruneFlowMetrics(c.flowMetricsTTL); ct > 0 {
+					c.logger.Info("purged idle flow metrics",
 						slog.Int("count", ct),
 					)
 				}
@@ -411,14 +434,17 @@ func (c *Collector) discoveryHandler(ctx context.Context) func(eventsource.Info)
 func (c *Collector) handleForgotten(source eventsource.Info) {
 	c.logger.Info("handling forgotten source", slog.String("id", source.ID))
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	s, ok := c.sources[source.ID]
+	if ok {
+		delete(c.sources, source.ID)
+	}
+	c.mu.Unlock()
 	if ok {
 		s.client.Close()
 		if s.manager != nil {
 			s.manager.Stop()
 		}
-		delete(c.sources, source.ID)
+		c.metrics.removeSourceMetrics(source.ID)
 	}
 	c.purgeQueue <- sourceRef(source)
 }

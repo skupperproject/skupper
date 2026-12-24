@@ -1,6 +1,10 @@
 package collector
 
 import (
+	"maps"
+	"sync"
+	"time"
+
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -11,7 +15,24 @@ type metrics struct {
 	flowBytesReceivedCounter *prometheus.CounterVec
 	requestsCounter          *prometheus.CounterVec
 
-	internal metricsInternal
+	internal  metricsInternal
+	flowCache *flowMetricsCache
+}
+
+type cachedTransportMetrics struct {
+	metrics  transportMetrics
+	lastUsed time.Time
+}
+
+type cachedAppMetrics struct {
+	metrics  appMetrics
+	lastUsed time.Time
+}
+
+type flowMetricsCache struct {
+	mu        sync.Mutex
+	transport map[labelSet]*cachedTransportMetrics
+	app       map[labelSet]*cachedAppMetrics
 }
 
 type metricsInternal struct {
@@ -107,7 +128,112 @@ func register(reg prometheus.Registerer) metrics {
 		m.internal.flowProcessingTime,
 		m.internal.pendingFlows,
 	)
+	m.flowCache = &flowMetricsCache{
+		transport: make(map[labelSet]*cachedTransportMetrics),
+		app:       make(map[labelSet]*cachedAppMetrics),
+	}
 	return m
+}
+
+func (ls labelSet) reverse() labelSet {
+	lRev := ls
+	lRev.SourceProcess, lRev.DestProcess = lRev.DestProcess, lRev.SourceProcess
+	lRev.SourceSiteName, lRev.DestSiteName = lRev.DestSiteName, lRev.SourceSiteName
+	lRev.SourceSiteID, lRev.DestSiteID = lRev.DestSiteID, lRev.SourceSiteID
+	return lRev
+}
+
+func (m metrics) transportFor(l labelSet) transportMetrics {
+	now := time.Now()
+	m.flowCache.mu.Lock()
+	defer m.flowCache.mu.Unlock()
+	if entry, ok := m.flowCache.transport[l]; ok {
+		entry.lastUsed = now
+		return entry.metrics
+	}
+	labels := l.asLabels()
+	legacyLabels := maps.Clone(labels)
+	legacyLabels["direction"] = "incoming"
+
+	legacyLabelsReverse := l.reverse().asLabels()
+	legacyLabelsReverse["direction"] = "outgoing"
+
+	tm := transportMetrics{
+		opened:               m.flowOpenedCounter.With(labels),
+		closed:               m.flowClosedCounter.With(labels),
+		sent:                 m.flowBytesSentCounter.With(labels),
+		received:             m.flowBytesReceivedCounter.With(labels),
+		latency:              m.internal.flowLatency.With(labels),
+		latencyLegacy:        m.internal.legancyLatency.With(legacyLabels),
+		latencyLegacyReverse: m.internal.legancyLatency.With(legacyLabelsReverse),
+	}
+	m.flowCache.transport[l] = &cachedTransportMetrics{
+		metrics:  tm,
+		lastUsed: now,
+	}
+	return tm
+}
+
+func (m metrics) appFor(l labelSet) appMetrics {
+	now := time.Now()
+	m.flowCache.mu.Lock()
+	defer m.flowCache.mu.Unlock()
+	if entry, ok := m.flowCache.app[l]; ok {
+		entry.lastUsed = now
+		return entry.metrics
+	}
+	am := appMetrics{
+		requests: m.requestsCounter.MustCurryWith(l.asLabels()),
+	}
+	m.flowCache.app[l] = &cachedAppMetrics{
+		metrics:  am,
+		lastUsed: now,
+	}
+	return am
+}
+
+func (m metrics) pruneFlowMetrics(ttl time.Duration) int {
+	if ttl <= 0 || m.flowCache == nil {
+		return 0
+	}
+	cutoff := time.Now().Add(-ttl)
+	pruned := 0
+	m.flowCache.mu.Lock()
+	defer m.flowCache.mu.Unlock()
+	for l, entry := range m.flowCache.transport {
+		if !entry.lastUsed.Before(cutoff) {
+			continue
+		}
+		labels := l.asLabels()
+		m.flowOpenedCounter.Delete(labels)
+		m.flowClosedCounter.Delete(labels)
+		m.flowBytesSentCounter.Delete(labels)
+		m.flowBytesReceivedCounter.Delete(labels)
+		m.internal.flowLatency.Delete(labels)
+		legacyLabels := maps.Clone(labels)
+		legacyLabels["direction"] = "incoming"
+		m.internal.legancyLatency.Delete(legacyLabels)
+		legacyLabelsReverse := l.reverse().asLabels()
+		legacyLabelsReverse["direction"] = "outgoing"
+		m.internal.legancyLatency.Delete(legacyLabelsReverse)
+		delete(m.flowCache.transport, l)
+		pruned++
+	}
+	for l, entry := range m.flowCache.app {
+		if !entry.lastUsed.Before(cutoff) {
+			continue
+		}
+		m.requestsCounter.DeletePartialMatch(l.asLabels())
+		delete(m.flowCache.app, l)
+		pruned++
+	}
+	return pruned
+}
+
+func (m metrics) removeSourceMetrics(sourceID string) {
+	labels := prometheus.Labels{"eventsource": sourceID}
+	m.internal.reconcileTime.DeletePartialMatch(labels)
+	m.internal.pendingFlows.DeletePartialMatch(labels)
 }
 
 var (

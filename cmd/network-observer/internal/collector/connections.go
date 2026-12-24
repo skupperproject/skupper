@@ -4,7 +4,6 @@ import (
 	"container/list"
 	"context"
 	"log/slog"
-	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,16 +18,15 @@ import (
 
 // connectionManager handles flow records for a specific event source.
 type connectionManager struct {
-	logger                *slog.Logger
-	flows                 store.Interface
-	records               store.Interface
-	source                store.SourceRef
-	graph                 *graph
-	idp                   idProvider
-	metrics               metrics
-	mcMu                  sync.Mutex
-	requestMetricsCache   map[labelSet]appMetrics
-	transportMetricsCache map[labelSet]transportMetrics
+	logger  *slog.Logger
+	flows   store.Interface
+	records store.Interface
+	source  store.SourceRef
+	graph   *graph
+	idp     idProvider
+	metrics metrics
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
 
 	ttl time.Duration
 
@@ -83,7 +81,13 @@ func newConnectionmanager(ctx context.Context, log *slog.Logger, source store.So
 		},
 	})
 
-	go m.run(ctx)
+	mCtx, cancel := context.WithCancel(ctx)
+	m.cancel = cancel
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		m.run(mCtx)
+	}()
 	return m
 }
 
@@ -94,12 +98,12 @@ func (c *connectionManager) handleTransportFlow(record vanflow.TransportBiflowRe
 		state.ID = record.ID
 		state.FirstSeen = state.LastSeen
 	}
-	metrics := state.metrics
-	if metrics == nil {
+	if state.labels == nil {
 		state.Dirty = true
 		c.transportFlows.Push(record.ID, state)
 		return
 	}
+	metrics := c.metrics.transportFor(*state.labels)
 	if !state.Opened {
 		metrics.opened.Inc()
 		metrics.closed.Add(0)
@@ -141,12 +145,12 @@ func (c *connectionManager) handleAppFlow(record vanflow.AppBiflowRecord) {
 		state.FirstSeen = time.Now()
 	}
 	state.LastSeen = time.Now()
-	metrics := state.metrics
-	if metrics == nil {
+	if state.labels == nil {
 		state.Dirty = true
 		c.appFlows.Push(record.ID, state)
 		return
 	}
+	metrics := c.metrics.appFor(*state.labels)
 	if !state.Terminated && record.EndTime != nil {
 		terminated := record.EndTime.Compare(dref(record.StartTime).Time) >= 0
 		if terminated {
@@ -244,7 +248,7 @@ func (c *connectionManager) reconcileRequest(state appState) (RequestRecord, rec
 	if !ok {
 		return r, missingTransport
 	}
-	if transState.metrics == nil {
+	if transState.labels == nil {
 		return r, unreconciledTransport
 	}
 
@@ -282,25 +286,8 @@ func (c *connectionManager) reconcileRequest(state appState) (RequestRecord, rec
 
 		stor: c.flows,
 	}
-	rr.metrics = c.getAppMetricSet(rr.toLabelSet())
+	c.metrics.appFor(rr.toLabelSet())
 	return rr, success
-}
-
-func (c *connectionManager) getAppMetricSet(l labelSet) appMetrics {
-	c.mcMu.Lock()
-	defer c.mcMu.Unlock()
-	if c.requestMetricsCache == nil {
-		c.requestMetricsCache = make(map[labelSet]appMetrics)
-	}
-	if m, ok := c.requestMetricsCache[l]; ok {
-		return m
-	}
-	labels := l.asLabels()
-	m := appMetrics{
-		requests: c.metrics.requestsCounter.MustCurryWith(labels),
-	}
-	c.requestMetricsCache[l] = m
-	return m
 }
 
 func (c *connectionManager) reconcile(state transportState) (ConnectionRecord, reconcileReason) {
@@ -391,48 +378,24 @@ func (c *connectionManager) reconcile(state transportState) (ConnectionRecord, r
 
 		FlowStore: c.flows,
 	}
-	cr.metrics = c.getTransportMetricSet(cr.toLabelSet())
+	c.metrics.transportFor(cr.toLabelSet())
 	return cr, success
-}
-
-func (c *connectionManager) getTransportMetricSet(l labelSet) transportMetrics {
-	c.mcMu.Lock()
-	defer c.mcMu.Unlock()
-	if c.transportMetricsCache == nil {
-		c.transportMetricsCache = make(map[labelSet]transportMetrics)
-	}
-	if m, ok := c.transportMetricsCache[l]; ok {
-		return m
-	}
-	lRev := l
-	lRev.SourceProcess, lRev.DestProcess = lRev.DestProcess, lRev.SourceProcess
-	lRev.SourceSiteName, lRev.DestSiteName = lRev.DestSiteName, lRev.SourceSiteName
-	lRev.SourceSiteID, lRev.DestSiteID = lRev.DestSiteID, lRev.SourceSiteID
-
-	labels := l.asLabels()
-	legacyLabels := maps.Clone(labels)
-	legacyLabels["direction"] = "incoming"
-
-	legacyLabelsReverse := lRev.asLabels()
-	legacyLabelsReverse["direction"] = "outgoing"
-	m := transportMetrics{
-		opened:               c.metrics.flowOpenedCounter.With(labels),
-		closed:               c.metrics.flowClosedCounter.With(labels),
-		sent:                 c.metrics.flowBytesSentCounter.With(labels),
-		received:             c.metrics.flowBytesReceivedCounter.With(labels),
-		latency:              c.metrics.internal.flowLatency.With(labels),
-		latencyLegacy:        c.metrics.internal.legancyLatency.With(legacyLabels),
-		latencyLegacyReverse: c.metrics.internal.legancyLatency.With(legacyLabelsReverse),
-	}
-	c.transportMetricsCache[l] = m
-	return m
 }
 
 func (c *connectionManager) run(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go c.scheduleReconcile(ctx)
-	go c.scheduleAppReconcile(ctx)
+	var subWG sync.WaitGroup
+	subWG.Add(2)
+	go func() {
+		defer subWG.Done()
+		c.scheduleReconcile(ctx)
+	}()
+	go func() {
+		defer subWG.Done()
+		c.scheduleAppReconcile(ctx)
+	}()
+	defer subWG.Wait()
 	invalidateCache := time.NewTicker(time.Second * 30)
 	defer invalidateCache.Stop()
 	purgeFlows := time.NewTicker(time.Second * 10)
@@ -460,7 +423,7 @@ func (c *connectionManager) run(ctx context.Context) {
 					// reconcilled, but have been waiting at least 15s (a delay
 					// for any related records to propagate before perminately
 					// associating a flow with an inferred source)
-					return state.metrics == nil &&
+					return state.labels == nil &&
 						time.Since(state.FirstSeen) > 15*time.Second
 				})(func(state transportState) bool {
 					ent, ok := c.flows.Get(state.ID)
@@ -612,9 +575,9 @@ type appReconcileResult struct {
 func (c *connectionManager) runAppReconcile() appReconcileResult {
 	var result appReconcileResult
 	c.appFlows.Matching(func(state *appState) bool {
-		return state.metrics == nil
+		return state.labels == nil
 	})(func(state appState) bool {
-		if state.metrics != nil {
+		if state.labels != nil {
 			return true
 		}
 		var push bool
@@ -635,8 +598,8 @@ func (c *connectionManager) runAppReconcile() appReconcileResult {
 		case success:
 			c.records.Add(request, c.source)
 			push = true
-			metrics := request.metrics
-			state.metrics = &metrics
+			labels := request.toLabelSet()
+			state.labels = &labels
 			result.Reconciled = append(result.Reconciled, request)
 
 			c.pairMu.Lock()
@@ -733,7 +696,7 @@ type reconcileResult struct {
 func (c *connectionManager) runReconcile() reconcileResult {
 	var result reconcileResult
 	c.transportFlows.Matching(func(state *transportState) bool {
-		return state.metrics == nil
+		return state.labels == nil
 	})(func(state transportState) bool {
 		var push bool
 		if state.Dirty {
@@ -752,8 +715,8 @@ func (c *connectionManager) runReconcile() reconcileResult {
 		case success:
 			push = true
 			c.records.Add(connection, c.source)
-			metrics := connection.metrics
-			state.metrics = &metrics
+			labels := connection.toLabelSet()
+			state.labels = &labels
 			result.Reconciled = append(result.Reconciled, connection)
 
 			c.pairMu.Lock()
@@ -829,6 +792,10 @@ func (c *connectionManager) scheduleReconcile(ctx context.Context) {
 }
 
 func (c *connectionManager) Stop() {
+	if c.cancel != nil {
+		c.cancel()
+		c.wg.Wait()
+	}
 	for _, e := range c.flows.List() {
 		c.flows.Delete(e.Record.Identity())
 	}
@@ -853,7 +820,7 @@ type appState struct {
 	Dirty       bool
 	Terminated  bool
 
-	metrics *appMetrics
+	labels *labelSet
 
 	FirstSeen time.Time
 	LastSeen  time.Time
@@ -873,7 +840,7 @@ type transportState struct {
 	BytesReceived uint64
 	LatencySet    bool
 
-	metrics *transportMetrics
+	labels *labelSet
 
 	FirstSeen time.Time
 	LastSeen  time.Time
