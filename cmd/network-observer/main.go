@@ -34,7 +34,10 @@ func run(cfg Config) error {
 	logger := slog.New(slog.Default().Handler())
 
 	// Startup message
-	logger.Info("Network Observer starting", slog.String("skupper_version", version.Version))
+	logger.Info("Network Observer starting",
+		slog.String("skupper_version", version.Version),
+		slog.Duration("resync_interval", cfg.ResyncInterval),
+	)
 
 	reg := prometheus.NewRegistry()
 	if cfg.NetworkID == "" {
@@ -79,6 +82,7 @@ func run(cfg Config) error {
 		cfg.FlowRecordTTL,
 		flowLogger,
 	)
+	collector.SetResyncInterval(cfg.ResyncInterval)
 
 	collectorAPI := server.New(
 		logger.With(slog.String("component", "api")),
@@ -260,6 +264,7 @@ func main() {
 	flags.StringVar(&cfg.ObserverID, "observer-id", "", "Unique observer replica identity (defaults to a generated UUID)")
 
 	flags.DurationVar(&cfg.FlowRecordTTL, "flow-record-ttl", 15*time.Minute, "How long to retain flow records in memory")
+	flags.DurationVar(&cfg.ResyncInterval, "resync-interval", 3*time.Minute, "Interval between periodic vanflow FLUSH requests to active sources (0 disables)")
 	flags.BoolVar(&cfg.CORSAllowAll, "cors-allow-all", false, "Development option to allow all origins")
 	flags.BoolVar(&cfg.EnableProfile, "profile", false, "Exposes the runtime profiling facilities from net/http/pprof on http://localhost:9970")
 

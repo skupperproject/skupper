@@ -22,9 +22,10 @@ type Config struct {
 	NetworkID       string
 	ObserverID      string
 
-	RouterURL     string
-	RouterTLS     TLSSpec
-	FlowRecordTTL time.Duration
+	RouterURL      string
+	RouterTLS      TLSSpec
+	FlowRecordTTL  time.Duration
+	ResyncInterval time.Duration
 
 	VanflowLoggingProfile string
 

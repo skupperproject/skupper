@@ -29,6 +29,7 @@ func New(logger *slog.Logger, factory session.ContainerFactory, reg prometheus.R
 	collector := &Collector{
 		logger:         logger,
 		flowRecordTTL:  flowRecordTTL,
+		resyncInterval: 3 * time.Minute,
 		session:        sessionCtr,
 		discovery:      eventsource.NewDiscovery(sessionCtr, eventsource.DiscoveryOptions{}),
 		sources:        make(map[string]eventSource),
@@ -60,9 +61,10 @@ func New(logger *slog.Logger, factory session.ContainerFactory, reg prometheus.R
 }
 
 type Collector struct {
-	logger        *slog.Logger
-	flowRecordTTL time.Duration
-	flowLogging   func(vanflow.RecordMessage)
+	logger         *slog.Logger
+	flowRecordTTL  time.Duration
+	resyncInterval time.Duration
+	flowLogging    func(vanflow.RecordMessage)
 
 	session   session.Container
 	discovery *eventsource.Discovery
@@ -94,6 +96,10 @@ func (c *Collector) GetGraph() Graph {
 	return c.graph
 }
 
+func (c *Collector) SetResyncInterval(d time.Duration) {
+	c.resyncInterval = d
+}
+
 func (c *Collector) Run(ctx context.Context) error {
 	c.session.Start(ctx)
 	g, ctx := errgroup.WithContext(ctx)
@@ -102,10 +108,60 @@ func (c *Collector) Run(ctx context.Context) error {
 	g.Go(c.monitoring(ctx))
 	g.Go(c.runDiscovery(ctx))
 	g.Go(c.runRecordCleanup(ctx))
+	g.Go(c.runPeriodicFlush(ctx))
 	g.Go(c.processManager.run(ctx))
 	g.Go(c.addressManager.run(ctx))
 	g.Go(c.pairManager.run(ctx))
 	return g.Wait()
+}
+
+func (c *Collector) runPeriodicFlush(ctx context.Context) func() error {
+	return func() error {
+		if c.resyncInterval <= 0 {
+			return nil
+		}
+		defer func() {
+			c.logger.Info("periodic flush worker shutdown complete")
+		}()
+		ticker := time.NewTicker(c.resyncInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+				c.flushActiveSources(ctx)
+			}
+		}
+	}
+}
+
+func (c *Collector) flushActiveSources(ctx context.Context) {
+	type activeSource struct {
+		id     string
+		client *eventsource.Client
+	}
+	c.mu.Lock()
+	active := make([]activeSource, 0, len(c.sources))
+	for id, src := range c.sources {
+		active = append(active, activeSource{id: id, client: src.client})
+	}
+	c.mu.Unlock()
+
+	for _, src := range active {
+		if ctx.Err() != nil {
+			return
+		}
+		sendCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := src.client.SendFlush(sendCtx)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			c.logger.Error("error sending periodic flush",
+				slog.String("source", src.id),
+				slog.Any("error", err),
+			)
+		}
+	}
 }
 
 func (c *Collector) updateGraph(event changeEvent, stor readonly) {
