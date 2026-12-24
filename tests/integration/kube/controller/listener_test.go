@@ -4,19 +4,27 @@ package kubecontrollertest
 
 import (
 	"context"
+	"fmt"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"maps"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/rand"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/util/retry"
+
+	"github.com/skupperproject/skupper/api/types"
 	"github.com/skupperproject/skupper/internal/fixtures"
 	kubeqdr "github.com/skupperproject/skupper/internal/kube/qdr"
-	"gotest.tools/v3/assert"
-	"k8s.io/apimachinery/pkg/api/meta"
-        "github.com/skupperproject/skupper/api/types"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	skupperv2alpha1 "github.com/skupperproject/skupper/pkg/apis/skupper/v2alpha1"
+	"gotest.tools/v3/assert"
 )
 
 func TestSiteWithListener(t *testing.T) {
@@ -396,4 +404,498 @@ func TestIdenticalListenerFailover(t *testing.T) {
 	cfg := routerConfig.Data[types.TransportConfigFile]
 	assert.Assert(t, strings.Contains(cfg, "listener/"+standby))
 	assert.Assert(t, !strings.Contains(cfg, "listener/"+owner))
+}
+
+// TestListenerUpdateHostPortAndRoutingKey updates a Listener's host,
+// port, and routing key in a single operation and verifies the resulting
+// Listener status, Service replacement, and router configuration.
+func TestListenerUpdateHostPortAndRoutingKey(t *testing.T) {
+	tc := setup(t)
+	namespace := "listener-update-" + rand.String(10)
+	tc.createNamespace(namespace)
+
+	// Make an overall time limit just in case. Individual
+	// verification steps will have their own little time limits.
+	ctx, cancel := context.WithTimeout(
+		context.Background(), 2*time.Minute)
+	defer cancel()
+
+	const (
+		listenerName = "test-listener"
+		originalHost = "original-svc"
+		originalPort = 8080
+		originalKey  = "original-key"
+		updatedHost  = "updated-svc"
+		updatedPort  = 9090
+		updatedKey   = "updated-key"
+	)
+
+	const endpointName = "listener/" + listenerName
+
+	// The expected state that we will verify also has the
+	// name of the old Service, so we can make sure that it
+	// is gone.
+	type expectedState struct {
+		host       string
+		port       int
+		routingKey string
+		absentHost string
+	}
+
+	// This is the state before the update: the original
+	// service should be here, and the new service should not.
+	originalState := expectedState{
+		host:       originalHost,
+		port:       originalPort,
+		routingKey: originalKey,
+		absentHost: updatedHost,
+	}
+
+	// After the update: new service is here, old one is not.
+	updatedState := expectedState{
+		host:       updatedHost,
+		port:       updatedPort,
+		routingKey: updatedKey,
+		absentHost: originalHost,
+	}
+
+	skupperClient := tc.clients.GetSkupperClient().SkupperV2alpha1()
+	kubeClient := tc.clients.GetKubeClient()
+	listeners := skupperClient.Listeners(namespace)
+	services := kubeClient.CoreV1().Services(namespace)
+	configMaps := kubeClient.CoreV1().ConfigMaps(namespace)
+
+	_, err := skupperClient.Sites(namespace).Create(
+		ctx,
+		fixtures.Site("mysite", namespace),
+		metav1.CreateOptions{})
+
+	assert.NilError(t, err)
+
+	listener := listenerWithHostPort(
+		listenerName,
+		namespace,
+		originalHost,
+		originalPort)
+
+	listener.Spec.RoutingKey = originalKey
+
+	created, err := listeners.Create(
+		ctx, listener, metav1.CreateOptions{})
+
+	assert.NilError(t, err)
+
+	// We will use this to make sure that we are continuing to
+	// see the same Listener through the whole test.
+	originalUID := created.UID
+
+	originalGeneration := created.Generation
+	t.Logf("Created Listener: UID=%s generation=%d",
+		originalUID, originalGeneration)
+
+	// We will use this fn to make sure we have the expected
+	// state both before and after the update.
+	verifyListener := func(
+		phase string,
+		want expectedState,
+		generation int64) {
+
+		t.Helper()
+
+		lastProblem := "no verification attempt completed"
+
+		// 'false' means we have not succeeded yet
+		// 'nil'   means no fatal error happened
+		notReady := func(format string, args ...any) (bool, error) {
+			lastProblem = fmt.Sprintf(format, args...)
+			return false, nil
+		}
+
+		err := wait.PollUntilContextTimeout(
+			ctx,
+			250*time.Millisecond,
+			30*time.Second,
+			true,
+			func(pollCtx context.Context) (bool, error) {
+
+				actual, err := listeners.Get(
+					pollCtx,
+					listenerName,
+					metav1.GetOptions{})
+
+				// It's OK if it's not found yet. Just try again.
+				if errors.IsNotFound(err) {
+					return notReady(
+						"Listener %q does not exist",
+						listenerName)
+				}
+
+				// Any other error stops the polling.
+				if err != nil {
+					return false, fmt.Errorf(
+						"getting Listener: %w", err)
+				}
+
+				// Make sure that we are seeing the same Listener
+				// through the whole test.
+				if actual.UID != originalUID {
+					return false, fmt.Errorf(
+						"Listener UID changed from %s to %s",
+						originalUID, actual.UID)
+				}
+
+				// Make sure that we are seeing the generation
+				// number that we expect.
+				if actual.Generation != generation {
+					return notReady(
+						"Listener generation is %d, expected %d",
+						actual.Generation, generation)
+				}
+
+				// Check that the three Listener properties have
+				// the expected values.
+				if actual.Spec.Host != want.host ||
+					actual.Spec.Port != want.port ||
+					actual.Spec.RoutingKey != want.routingKey {
+
+					return notReady(
+						"Listener has host=%q port=%d routingKey=%q; "+
+							"expected host=%q port=%d routingKey=%q",
+						actual.Spec.Host,
+						actual.Spec.Port,
+						actual.Spec.RoutingKey,
+						want.host,
+						want.port,
+						want.routingKey)
+				}
+
+				// Now the Spec has the right values, but
+				// has the Controller processed them?
+				configured := meta.FindStatusCondition(
+					actual.Status.Conditions,
+					skupperv2alpha1.CONDITION_TYPE_CONFIGURED)
+
+				if configured == nil {
+					return notReady(
+						"Listener has no Configured condition")
+				}
+
+				if configured.Status != metav1.ConditionTrue {
+					return notReady(
+						"Configured=%s, reason=%q, message=%q",
+						configured.Status,
+						configured.Reason,
+						configured.Message)
+				}
+
+				// Now the Listener has the right config, so
+				// just make sure it is the right Listener.
+				// It should have the generation number we are
+				// expecting.
+				if configured.ObservedGeneration != generation {
+					return notReady(
+						"Configured condition describes generation %d, "+
+							"expected %d",
+						configured.ObservedGeneration,
+						generation)
+				}
+
+				// Make sure that the old Service has gone away.
+				_, err = services.Get(
+					pollCtx,
+					want.absentHost,
+					metav1.GetOptions{})
+
+				if err == nil {
+					return notReady(
+						"Service %q still exists but should be absent",
+						want.absentHost)
+				}
+
+				// The error we *want* is NotFound.
+				// Anything else is bad.
+				if !errors.IsNotFound(err) {
+					return false, fmt.Errorf(
+						"checking absence of Service %q: %w",
+						want.absentHost, err)
+				}
+
+				// The Listener's Host property becomes part of its
+				// K8S Service.  So if this get succeeds, that also
+				// means that the right Host name is now in the
+				// K8S Service config.
+				svc, err := services.Get(
+					pollCtx,
+					want.host,
+					metav1.GetOptions{})
+
+				if errors.IsNotFound(err) {
+					return notReady(
+						"Service %q does not exist",
+						want.host)
+				}
+
+				if err != nil {
+					return false, fmt.Errorf(
+						"getting Service %q: %w",
+						want.host, err)
+				}
+
+				// We only made one Listener, so there better
+				// only be one port.
+				if len(svc.Spec.Ports) != 1 {
+					return notReady(
+						"Service %q has %d ports, expected 1",
+						want.host,
+						len(svc.Spec.Ports))
+				}
+				servicePort := svc.Spec.Ports[0]
+
+				// The Service's public port better equal the
+				// Port in the Listener.
+				if servicePort.Port != int32(want.port) {
+					return notReady(
+						"Service %q has port %d, expected %d",
+						want.host,
+						servicePort.Port,
+						want.port)
+				}
+
+				// The Listener's name is also the name of the
+				// Service's port.
+				if servicePort.Name != listenerName {
+					return notReady(
+						"Service port name is %q, expected %q",
+						servicePort.Name, listenerName)
+				}
+
+				// This better still be a TCP Listener.
+				if servicePort.Protocol != corev1.ProtocolTCP {
+					return notReady(
+						"Service protocol is %q, expected TCP",
+						servicePort.Protocol)
+				}
+
+				// The Service gets labeled with the Listener's
+				// name. Make sure that's still right.
+				if svc.Labels["internal.skupper.io/listener"] != listenerName {
+					return notReady(
+						"Service %q has incorrect Listener label: %q",
+						want.host,
+						svc.Labels["internal.skupper.io/listener"])
+				}
+
+				// Make sure the Service selector is what we expect.
+				expectedSelector := routerSelector()
+				if !maps.Equal(svc.Spec.Selector, expectedSelector) {
+					return notReady(
+						"Service selector is %v, expected %v",
+						svc.Spec.Selector,
+						expectedSelector)
+				}
+
+				cm, err := configMaps.Get(
+					pollCtx,
+					"skupper-router",
+					metav1.GetOptions{})
+
+				if errors.IsNotFound(err) {
+					return notReady(
+						"Router ConfigMap does not exist")
+				}
+
+				if err != nil {
+					return false, fmt.Errorf(
+						"getting Router ConfigMap: %w", err)
+				}
+
+				cfg, err := kubeqdr.GetRouterConfigFromConfigMap(cm)
+
+				if err != nil {
+					return false, fmt.Errorf(
+						"parsing Router ConfigMap: %w", err)
+				}
+
+				if cfg == nil {
+					return notReady(
+						"Router configuration is empty")
+				}
+
+				endpoint, found :=
+					cfg.Bridges.TcpListeners[endpointName]
+
+				if !found {
+					return notReady(
+						"Router TCP Listener %q does not exist",
+						endpointName)
+				}
+
+				// The Kubernetes controller deliberately leaves the
+				// router's bind host empty.
+				if endpoint.Host != "" {
+					return notReady(
+						"Router TCP Listener %q has host %q, expected an empty host",
+						endpointName,
+						endpoint.Host)
+				}
+
+				// We don't have a running Router, but we can at
+				// least check that the routing key got into the
+				// Router config properly.
+				if endpoint.Address != want.routingKey {
+					return notReady(
+						"Router address is %q, expected %q",
+						endpoint.Address,
+						want.routingKey)
+				}
+
+				// Make sure that the Router port is reasonable.
+				routerPort, err := strconv.Atoi(endpoint.Port)
+
+				if err != nil {
+					return notReady(
+						"Router port %q is not an integer",
+						endpoint.Port)
+				}
+				if routerPort < 1 || routerPort > 65535 {
+					return notReady(
+						"Router port %d is outside the valid range",
+						routerPort)
+				}
+
+				if servicePort.TargetPort.Type != intstr.Int {
+					return notReady(
+						"Service target port is not numeric: %v",
+						servicePort.TargetPort)
+				}
+
+				// Service target port should be the same as the
+				// one the router would be listening on.
+				if servicePort.TargetPort.IntVal != int32(routerPort) {
+					return notReady(
+						"Service TargetPort is %d but router port is %d",
+						servicePort.TargetPort.IntVal,
+						routerPort)
+				}
+
+				// We only have one Listener, so there better be
+				// only one router TCP "listener/".
+				for name := range cfg.Bridges.TcpListeners {
+
+					if strings.HasPrefix(name, "listener/") &&
+						name != endpointName {
+
+						return notReady(
+							"Unexpected router TCP Listener %q",
+							name)
+					}
+				}
+
+				// All checks are good, and the old Service
+				// is gone.
+
+				return true, nil
+			})
+
+		if err != nil {
+			t.Fatalf(
+				"%s verification failed: %v; last mismatch: %s",
+				phase, err, lastProblem)
+		}
+
+		t.Logf(
+			"%s configuration verified: host=%q port=%d "+
+				"routingKey=%q generation=%d",
+			phase,
+			want.host,
+			want.port,
+			want.routingKey,
+			generation)
+	}
+
+	// Verify that the original Listener is all as we expect.
+	verifyListener(
+		"Original",
+		originalState,
+		originalGeneration)
+
+	// Update all three properties at once.
+	var updated *skupperv2alpha1.Listener
+
+	// Just in case we have an obsolete resource version
+	// and K8S rejects us because of that, try again.
+	err = retry.RetryOnConflict(
+		retry.DefaultRetry,
+		func() error {
+
+			// Get latest version of the
+			// Listener each time, so we don't
+			// get another conflict.
+			current, err := listeners.Get(
+				ctx,
+				listenerName,
+				metav1.GetOptions{})
+
+			if err != nil {
+				return err
+			}
+
+			// Confirm that no one has replaced the Listener
+			// while we were waiting.
+
+			// And make sure we are still seeing the same
+			// Listener. Just to be sure...
+			if current.UID != originalUID {
+				return fmt.Errorf(
+					"Listener was replaced before update")
+			}
+
+			if current.Generation != originalGeneration {
+				return fmt.Errorf(
+					"Listener generation changed unexpectedly "+
+						"from %d to %d before update",
+					originalGeneration,
+					current.Generation)
+			}
+
+			// This is the central operation of the test.
+			//
+			// Modify all three properties in the local
+			// Go representation of the Listener.
+
+			// Do all three changes in a single update.
+			current.Spec.Host = updatedHost
+			current.Spec.Port = updatedPort
+			current.Spec.RoutingKey = updatedKey
+
+			updated, err = listeners.Update(
+				ctx,
+				current,
+				metav1.UpdateOptions{})
+
+			// If we somehow get a conflict error here,
+			// we will retry.
+			return err
+		})
+
+	assert.NilError(t, err)
+
+	// If everything worked, we will have the same ID,
+	// but a new generation number.
+	assert.Equal(t, updated.UID, originalUID)
+	assert.Assert(t, updated.Generation > originalGeneration)
+
+	t.Logf(
+		"Updated Listener: UID=%s generation=%d -> %d",
+		updated.UID,
+		originalGeneration,
+		updated.Generation)
+
+	// And finally make sure that the final state is as we expect.
+	verifyListener(
+		"Updated",
+		updatedState,
+		updated.Generation)
+
+	t.Log("All Listener property updates verified successfully")
 }
